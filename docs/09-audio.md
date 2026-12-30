@@ -1,6 +1,10 @@
 # Audio: speaker and headphones
 
-The port's kernel has no sound at all, and every audio path of this phone
+For the Arch console, see [setup and testing](../README.md#internal-audio).
+The image includes the modules and ALSA profiles. The instructions for
+`extras/install.sh` and PipeWire below apply to Ubuntu.
+
+The base kernel has no built-in audio drivers. Every internal audio path
 goes through **ABOX**, Samsung's audio subsystem with its own Cortex-A7 DSP
 ("Calliope"). Its DMA engines are programmed only by that DSP's firmware, so
 `src/sound/` boots the **stock firmware** on mainline and drives the rest
@@ -14,7 +18,7 @@ ALSA card "Galaxy S9+" (s9p-abox-pcm)
    RDMA: firmware, by IPC         routing, UAIF, clocks, pins: AP registers
 ```
 
-Build with `scripts/build/build_extras.sh`, install with
+On Ubuntu, build with `scripts/build/build_extras.sh`, install with
 `sudo extras/install.sh audio`, reboot. HDMI audio is a separate, much simpler
 path without ABOX: see [08-usb-c-display.md](08-usb-c-display.md).
 

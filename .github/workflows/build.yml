@@ -12,6 +12,8 @@ on:
       - 'scripts/flash/twrp-update-binary.sh'
       - 'scripts/install-usb-keyboard.py'
       - 'device/**'
+      - 'extras/audio/files/usr/share/alsa/**'
+      - 'extras/microsd/files/**'
       - 'image/**'
       - 'firmware/**'
       - 'bootloader/**'
@@ -27,9 +29,9 @@ concurrency:
 
 jobs:
   kernel:
-    name: kernel + uniLoader boot image
+    name: kernel, uniLoader and Arch Linux ARM console image
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 360
     env:
       BUILD: /mnt/build
     steps:
@@ -51,6 +53,9 @@ jobs:
 
       - name: Kernel (build_stable.sh)
         run: sudo -E scripts/build/build_stable.sh
+
+      - name: Build matching Arch audio and microSD modules
+        run: sudo -E scripts/build/build_arch_modules.sh
 
       - name: Display switching, rollback and full-sleep recovery simulations
         run: python3 scripts/ci/test-fhd.py
@@ -112,7 +117,7 @@ jobs:
           python3 scripts/build/pack_twrp.py dist/uniloader/boot-s9plus.img --output-dir "$RUNNER_TEMP/twrp"
           (cd "$RUNNER_TEMP/twrp" && sha256sum -c boot-s9plus-boot-only.zip.sha256)
 
-      - name: Logs
+      - name: Kernel logs
         if: failure()
         run: |
           sudo tail -n 80 "$BUILD/stable-build.log" || true
@@ -120,13 +125,7 @@ jobs:
           sudo cat "$BUILD/stable-build.log" > /tmp/fail.log 2>/dev/null || true
           python3 scripts/ci/annotate_tail.py /tmp/fail.log kernel
 
-  rootfs:
-    name: Arch Linux ARM console image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@v7
-
+      # Build USERDATA on the same runner so it gets this kernel's modules.
       - name: Host packages
         run: |
           sudo apt-get update -qq
@@ -135,8 +134,28 @@ jobs:
           sudo systemctl restart systemd-binfmt.service
           grep -q '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
 
+      - name: Check the incremental Arch driver packages
+        run: |
+          export PKGDEST="$RUNNER_TEMP/star2lte-packages"
+          scripts/build/pack_arch_modules.sh
+          (cd "$PKGDEST" && sha256sum -c SHA256SUMS)
+          root="$RUNNER_TEMP/module-test"
+          mkdir -p "$root/usr/lib"
+          ln -s usr/lib "$root/lib"
+          for pkg in "$PKGDEST"/*.pkg.tar.zst; do
+            bsdtar -xf "$pkg" -C "$root" usr
+          done
+          release=$(cat "$BUILD/src/mainline/out/include/config/kernel.release")
+          depmod -b "$root" "$release"
+          for mod in exfat s9p-sd-board s9p-abox-pcm s9p-max98512 s9p-audio-board snd-soc-cs47l92 madera-spi; do
+            modprobe -d "$root" -S "$release" --show-depends "$mod"
+          done
+
       - name: Panel recovery with simulated sysfs
         run: bash scripts/ci/test-green-screen.sh
+
+      - name: Audio firmware and routing with simulated hardware
+        run: bash scripts/ci/test-arch-audio.sh
 
       - name: Keyboard transfer with serial terminal job control
         run: python3 scripts/ci/test-keyboard-transfer.py
@@ -183,11 +202,11 @@ jobs:
           sudo chown "$USER" /mnt/s9plus-image
           WORK=/mnt/s9plus-image python3 scripts/ci/arch-boot-test.py /mnt/image-out/s9plus-arch-rootfs.img 2>&1 | tee /tmp/vm.log
 
-      - name: Logs
+      - name: Image logs
         if: failure()
         run: |
           if [ -f /tmp/vm.log ]; then
             python3 scripts/ci/annotate_tail.py /tmp/vm.log arch-boot-test.py
-          else
+          elif [ -f /tmp/image.log ]; then
             python3 scripts/ci/annotate_tail.py /tmp/image.log build-image.sh
           fi

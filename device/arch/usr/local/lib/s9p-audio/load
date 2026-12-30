@@ -1,0 +1,42 @@
+#!/bin/bash
+# Bring up the codec before starting the DSP, which boots only once per reset.
+set -eu
+wait_for() {
+    for ((i = 0; i < 50; i++)); do
+        if [[ -e $1 ]]; then return 0; fi
+        sleep 0.1
+    done
+    echo "Audio device did not appear: $1" >&2
+    exit 1
+}
+
+# Register the codec's pin controller before the CS47L93 binds. AIF1 TX
+# needs the default pin configuration for the two PDM microphones.
+for mod in pinctrl-madera gpio-madera snd-soc-cs47l92 s9p-audio-board madera-spi; do
+    modprobe "$mod"
+done
+wait_for /sys/bus/platform/devices/cs47l92-codec/driver
+# The console has no modem. Use private zeroed buffers for the voice area.
+modprobe s9p-abox vss=0
+modprobe s9p-max98512
+modprobe s9p-abox-pcm
+wait_for /proc/asound/S9/pcm0c
+wait_for /proc/asound/S9/pcm0p
+wait_for /proc/asound/S9/pcm1p
+
+# Existing installations keep Arch's udev rule and sound.target restore job.
+# Let both finish before setting levels. The full image masks both restorers.
+if [[ ! /etc/udev/rules.d/90-alsa-restore.rules -ef /dev/null ]]; then
+    card=$(readlink /proc/asound/S9)
+    udevadm wait --timeout=5 "/dev/snd/controlC${card#card}"
+    systemctl start sound.target
+fi
+
+# Start quietly: -40 dB on the jack, -12 dB digital on both amplifiers.
+amixer -q -c S9 cset "name='HPOUT2 Digital Volume'" 48,48
+for side in Left Right; do
+    amixer -q -c S9 cset "name='$side Digital Volume'" 16
+done
+# A TTY has no session manager to apply UCM. Each output has its own PCM;
+# enabling the routes does not start playback or record anything.
+alsaucm -c hw:S9 set _verb HiFi set _enadev Mic set _enadev Headphones set _enadev Speaker

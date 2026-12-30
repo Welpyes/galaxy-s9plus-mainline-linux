@@ -1,0 +1,55 @@
+#!/bin/bash
+# ExecCondition: keep the console usable without a stock VENDOR partition.
+set -eu
+dest=/usr/lib/firmware
+if [[ -s $dest/calliope_sram.bin && -s $dest/calliope_dram.bin ]]; then
+    exit 0
+fi
+
+# A removable disk can also have a VENDOR label. Only use the internal UFS
+# disk that the initramfs uses for USERDATA. Its GPT is available before udev.
+vendor=
+for part in /sys/class/block/sda[0-9]*; do
+    if grep -qsx PARTNAME=VENDOR "$part/uevent"; then
+        vendor=/dev/${part##*/}
+        break
+    fi
+done
+if [[ -z $vendor || ! -b $vendor ]]; then
+    echo 'Skipping audio: no VENDOR partition on the internal UFS disk' >&2
+    exit 1
+fi
+
+mnt=$(mktemp -d /run/s9p-vendor.XXXXXXXX)
+stage=
+cleanup() {
+    if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
+    if mountpoint -q "$mnt"; then umount "$mnt"; fi
+    rmdir "$mnt"
+}
+trap cleanup EXIT
+# Prevent ext4 journal replay, even on a dirty Android partition.
+mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$vendor" "$mnt"
+src=$mnt/firmware
+if [[ -L $src || ! -d $src ]]; then
+    echo 'Skipping audio: missing VENDOR/firmware directory' >&2
+    exit 1
+fi
+mkdir -p "$dest"
+stage=$(mktemp -d "$dest/.s9p-audio.XXXXXXXX")
+for file in calliope_sram.bin calliope_dram.bin calliope_iva.bin dsm.bin dsm_tune.bin \
+            AP_AUDIO_SLSI.bin APBargeIn_AUDIO_SLSI.bin APBiBF_AUDIO_SLSI.bin \
+            APDV_AUDIO_SLSI.bin SoundBoosterParam.bin; do
+    if [[ ! -L $src/$file && -f $src/$file && -s $src/$file ]]; then
+        install -m644 "$src/$file" "$stage/$file"
+    fi
+done
+if [[ ! -s $stage/calliope_sram.bin || ! -s $stage/calliope_dram.bin ]]; then
+    echo 'Skipping audio: missing Calliope SRAM or DRAM firmware' >&2
+    exit 1
+fi
+# Publish complete files only. Leave a manual installation intact.
+for file in "$stage"/*.bin; do
+    if [[ ! -s $dest/${file##*/} ]]; then mv -T "$file" "$dest/${file##*/}"; fi
+done
+echo 'Copied ABOX firmware from the phone’s read-only VENDOR partition'

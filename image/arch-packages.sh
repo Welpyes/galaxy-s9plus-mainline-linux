@@ -48,4 +48,5 @@ for attempt in 1 2 3; do
     ((attempt < 3)) || exit 1
 done
 target pacman -Su --needed "${options[@]}" \
-    networkmanager wpa_supplicant iw usbutils bash-completion less htop tmux nano
+    networkmanager wpa_supplicant iw usbutils bash-completion less htop tmux nano \
+    alsa-utils alsa-ucm-conf

@@ -11,6 +11,12 @@ fi
 . "$REPO/image/common/lib.sh"  # log, die and make_ext4
 WORK=${WORK:-$REPO/.build}
 OUT=${OUT:-$REPO/dist/image}
+modules=${ARCH_MODULES:-$REPO/dist/arch-modules}
+[[ -s $modules/SHA256SUMS ]] || die 'run scripts/build/build_arch_modules.sh for the matching BOOT first'
+(cd "$modules" && sha256sum --quiet -c SHA256SUMS)
+releases=("$modules"/*-star2lte-tty*)
+[[ ${#releases[@]} == 1 && -d ${releases[0]} ]] || die 'expected one star2lte TTY module release'
+krel=${releases[0]##*/}
 mirror=${ARCH_ARM_MIRROR:-https://de3.mirror.archlinuxarm.org}
 archive=ArchLinuxARM-aarch64-latest.tar.gz
 signer=68B3537F39A313B3E574D06777193F152BDBE6A6
@@ -74,7 +80,7 @@ mv "$R/tmp/ldconfig" "$R/usr/bin/ldconfig"
 arm ldconfig
 rm -rf "$R/tmp/nohooks" "$R"/usr/lib/modules/* "$R"/boot/initramfs-*.img
 
-log 'Update Arch Linux ARM and install networking and console tools'
+log 'Update Arch Linux ARM and install networking, ALSA and console tools'
 # Leave all mounts behind when the package transaction exits, even on failure.
 mkdir -p "$WORK/packages"
 unshare --mount --pid --fork --mount-proc="$R/proc" bash "$REPO/image/arch-packages.sh" \
@@ -82,6 +88,16 @@ unshare --mount --pid --fork --mount-proc="$R/proc" bash "$REPO/image/arch-packa
 arm pacman -Dk
 arm pacman -Qqe
 rm -rf "$R/tmp/build-keys"
+log "Install internal audio and microSD modules for $krel"
+mkdir -p "$R/usr/lib/modules/$krel"
+cp -a --no-preserve=ownership "$modules/$krel/." "$R/usr/lib/modules/$krel/"
+# BOOT has built-ins only; every loadable driver here is external.
+: > "$R/usr/lib/modules/$krel/modules.order"
+arm depmod -a "$krel"
+for mod in exfat s9p-sd-board s9p-audio-board pinctrl-madera gpio-madera madera-spi \
+           snd-soc-cs47l92 s9p-abox s9p-max98512 s9p-abox-pcm; do
+    arm modprobe -n -S "$krel" "$mod"
+done
 rm -f "$R"/etc/ssh/ssh_host_* "$R/var/lib/systemd/random-seed" "$R/var/lib/dbus/machine-id"
 rm -f "$R/etc/resolv.conf"
 : > "$R/etc/resolv.conf"
@@ -112,16 +128,25 @@ for f in etc/systemd/{logind.conf.d/10-s9plus.conf,system.conf.d/s9p-watchdog.co
     install -D -m"$(stat -c %a "$base/$f")" "$base/$f" "$R/$f"
 done
 cp -a --no-preserve=ownership "$REPO/device/arch/." "$R/"
+cp -a --no-preserve=ownership "$REPO/extras/microsd/files/." "$R/"
+ucm=usr/share/alsa/ucm2/conf.d/s9p-audio
+install -Dm644 -t "$R/$ucm" "$REPO/extras/audio/files/$ucm/"*.conf
+# Only s9p-audio sets the initial gains and routes. Both the sound.target
+# service and udev otherwise restore arbitrary saved values during card probe.
+units mask alsa-restore.service
+ln -s /dev/null "$R/etc/udev/rules.d/90-alsa-restore.rules"
 # USB host and HID are built into the TTY kernel. Never pick up modules
 # from a previous build just because the old archive is still in dist/.
 [[ ! -e $R/etc/systemd/system/s9p-usb-keyboard.service ]]
 units mask sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 units enable getty@tty1.service s9p-stability.service usb-gadget.service s9p-green-screen.service
 units enable NetworkManager.service systemd-timesyncd.service s9p-pacman-keyring.service
+units enable s9p-sd.service s9p-audio.service
 units disable NetworkManager-wait-online.service
 units set-default multi-user.target
 [[ -x $R/usr/local/sbin/s9p-green-screen && -x $R/usr/bin/agetty && ! -e $R/usr/bin/sshd ]]
-for cmd in NetworkManager nmcli nmtui wpa_supplicant iw rfkill lsusb nano less htop tmux; do
+for cmd in NetworkManager nmcli nmtui wpa_supplicant iw rfkill lsusb nano less htop tmux \
+           aplay arecord amixer alsaucm lsblk; do
     [[ -x $R/usr/bin/$cmd ]] || die "missing target command: $cmd"
 done
 compgen -G "$R/usr/lib/NetworkManager/*/libnm-device-plugin-wifi.so" >/dev/null || die 'missing Wi-Fi plugin'

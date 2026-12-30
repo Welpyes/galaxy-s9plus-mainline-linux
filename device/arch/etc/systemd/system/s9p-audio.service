@@ -1,0 +1,17 @@
+[Unit]
+Description=Galaxy S9+ internal speakers, headphones and microphones
+ConditionFirmware=device-tree-compatible(samsung,star2lte)
+ConditionPathIsDirectory=/usr/lib/modules/%v/extra/s9p-audio
+# Both board modules allocate phandles by scanning the live device tree.
+After=systemd-modules-load.service s9p-sd.service
+
+[Service]
+Type=oneshot
+PrivateMounts=yes
+ExecCondition=/usr/local/lib/s9p-audio/firmware
+ExecStart=/usr/local/lib/s9p-audio/load
+RemainAfterExit=yes
+TimeoutStartSec=30s
+
+[Install]
+WantedBy=multi-user.target

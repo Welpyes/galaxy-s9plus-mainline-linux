@@ -21,7 +21,8 @@ credits and Ubuntu-specific instructions.
 
 This table covers the default **Arch Linux ARM console image** on `star2lte`.
 It reflects phone tests across Arch builds, including kernel `#19` for display
-switching. The Arch image skips the [Ubuntu extras](extras/README.md).
+switching. The new USERDATA build includes [internal audio and microSD](#audio-and-microsd)
+from this port. Both still need testing on Arch hardware.
 
 ✅ Working on the phone · 🟡 Partial or still under test ·
 ❌ Unavailable in this image · ❓ Untested
@@ -33,7 +34,7 @@ switching. The Arch image skips the [Ubuntu extras](extras/README.md).
 | Desktop | ❌ | Text console only. No desktop, display manager or on-screen keyboard. |
 | GPU | 🟡 | Panfrost detects the Mali-G72 MP18. Desktop acceleration remains untested on Arch. |
 | Storage | ✅ | Arch boots from the internal UFS 2.1 drive. The ext4 filesystem expands to fill USERDATA. |
-| microSD | ❌ | The internal slot needs a board driver omitted from Arch. TWRP can still read installer ZIPs from microSD. |
+| microSD | ❓ | DWMMC2 board driver, card detection, UHS-I, FAT and exFAT. Mount cards manually. |
 | Touchscreen | 🟡 | The S6SY761 registers as an input device. Touch input at all three resolutions remains untested. |
 | Wi-Fi | ✅ | BCM4361 with `brcmfmac` and built-in firmware. Connect through [NetworkManager](#networking-from-the-console) using `nmtui` or `nmcli`. |
 | Bluetooth | ❌ | Bluetooth support is disabled in the console kernel. |
@@ -42,10 +43,10 @@ switching. The Arch image skips the [Ubuntu extras](extras/README.md).
 | USB-C dock | 🟡 | USB 2.0 hub support only. **Leave the dock’s charging input disconnected.** Simultaneous charging and host mode are unsupported. |
 | USB storage and Ethernet | ❓ | Drivers are built in. Physical drives and Ethernet adapters remain untested on Arch. |
 | USB device mode | ✅ | USB serial login at 115200 8N1. The image provides no USB network interface or SSH server. |
-| HDMI audio | ❌ | The console kernel has no audio support. |
-| Speaker | ❌ | The image omits the ABOX DSP and amplifier drivers. |
-| Headphone jack | ❌ | The CS47L93 audio codec driver is absent. |
-| Microphones | ❌ | No internal or headset microphone capture. |
+| HDMI audio | ❌ | The console image has no DisplayPort audio path. |
+| Speaker | ❓ | Stereo MAX98512 amplifiers with limited gain. Internal audio needs Samsung ABOX firmware. |
+| Headphone jack | ❓ | CS47L93 playback on PCM 0. Manual selection only. |
+| Microphones | ❓ | Two internal PDM microphones on PCM 0. No headset microphone. |
 | Battery telemetry | ✅ | The fuel gauge reports charge, voltage and current. The pack thermistor supplies [temperature readings](#power-build-checks). |
 | Charging | 🟡 | MAX77705 USB charging works. Temperature cutoffs have been tested in simulation only. |
 | Vibration | ❌ | The haptic driver is absent. |
@@ -289,6 +290,61 @@ Alternatively, use the saved Ubuntu build's own flash instructions to write
 its `dist/image/s9plus-rootfs.img` and wrapped BOOT. That returns you to the
 original Ubuntu image and its original login credentials.
 
+## Audio and microSD
+
+On the original Arch console image, [install the driver packages with pacman](docs/arch-driver-packages.md)
+to add either feature without reflashing. The full audio + microSD image
+already has both drivers. Do not install the packages over those files.
+
+The new modules, firmware helper, services and ALSA tools are part of USERDATA.
+Flashing BOOT alone cannot add them to an older installation. The full ZIP
+**erases the installed system and all internal storage**. Make off-device backups first.
+
+### Internal audio
+
+On first boot, `s9p-audio.service` reads the phone's own **VENDOR** partition
+on internal UFS as read-only ext4 with journal replay disabled. It copies only
+the [ABOX firmware](docs/09-audio.md#firmware-and-memory) into `/usr/lib/firmware`.
+No firmware is downloaded. If the stock partition or the required
+`calliope_sram.bin` and `calliope_dram.bin` are missing, audio skips startup.
+You can supply the files from your own stock firmware in `/usr/lib/firmware`
+and start `s9p-audio.service`. Leave ABOX loaded once it starts.
+
+```bash
+journalctl -b -u s9p-audio --no-pager
+aplay -l
+arecord -l
+arecord -f S16_LE -r 48000 -c 2 -d 5 /run/mic.wav
+aplay -D plughw:S9,0 /run/mic.wav   # 3.5 mm headphones
+aplay /run/mic.wav                  # speakers, the default output
+rm /run/mic.wav
+```
+
+Speak while recording. Check both channels on playback. **Plugging in headphones
+does not mute the speakers**: choose `plughw:S9,0` explicitly. The headset mic
+is unsupported. Start with headphones off your ears. Use `alsamixer -c S9` for
+volume. Keep speaker gain low: Samsung's DSM protection is unavailable. The
+driver limits analog gain to +9 dB and starts at +3 dB. Boot sets digital
+volume to −12 dB on both speakers and −40 dB on the jack.
+
+### microSD slot
+
+Use a backed-up card. Confirm the partition name with `lsblk` before mounting
+it. This example reads an exFAT or FAT card without writing to it:
+
+```bash
+journalctl -b -u s9p-sd --no-pager
+lsblk -f
+mkdir -p /mnt/sd
+mount -o ro /dev/mmcblk0p1 /mnt/sd
+ls -l /mnt/sd
+umount /mnt/sd
+```
+
+Always unmount before removal. Reinsert and check `lsblk -f` for hot-plug.
+For a card with UHS-I errors, set `uhs=0` in `/etc/modprobe.d/s9p-sd.conf`
+and reboot to try 50 MHz. See [the driver notes](docs/14-microsd.md).
+
 ## Power build checks
 
 Keep the first charge supervised. After at least a minute at the login prompt,
@@ -425,7 +481,11 @@ For a kernel update only, skip to [Pack the ZIPs](#pack-the-zips).
 
 ### Build Arch USERDATA
 
-The Arch image builds independently. On Linux, use Bash, coreutils, util-linux,
+Build the audio and microSD modules against the completed BOOT tree first.
+The module builder uses a temporary kernel configuration and verifies imports
+against `out/vmlinux.symvers`. It leaves BOOT and the built-in USB drivers
+unchanged. Rebuild the modules for each new kernel, even if `uname -r` matches.
+On Linux, use Bash, coreutils, util-linux,
 systemd, `bsdtar`, curl, GnuPG (`gpg` and `gpgv`), OpenSSL, e2fsprogs and, on
 non-ARM64 hosts, `qemu-aarch64-static`. Rootless builds use subordinate UID/GID
 mappings and a private `binfmt_misc` mount (Linux 6.7 or newer). Root builds on
@@ -437,6 +497,7 @@ to a private root password of at least eight characters. Keep it exported
 until the optional VM test finishes. The default is `changeme`.
 
 ```bash
+sudo scripts/build/build_arch_modules.sh
 sudo systemctl restart systemd-binfmt.service
 grep '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
 export WORK="$PWD/.build/net" OUT="$PWD/dist/image-net"
@@ -447,9 +508,18 @@ sudo --preserve-env=IMAGE_PASSWORD WORK="$WORK" OUT="$OUT" image/build-image.sh
 e2fsck -fn "$OUT/s9plus-arch-rootfs.img"
 ```
 
-For a rootless build with the prerequisites above, run `image/build-image.sh`
-as your user in a fresh workspace. Skip the system-wide binfmt setup. No
-Ubuntu extras or out-of-tree modules are required for the Arch console.
+For a rootless build with the prerequisites above, run the module and image
+scripts as your user in a fresh workspace. Skip the system-wide binfmt setup.
+The module builder refuses to overwrite `dist/arch-modules`. To keep multiple
+builds, pass the same fresh `ARCH_MODULES` path to both scripts. The Ubuntu
+extras installer is unnecessary.
+
+To produce [pacman packages](docs/arch-driver-packages.md) for existing
+installs, run `scripts/build/pack_arch_modules.sh` after building the modules
+and before changing the kernel tree. This step needs `bsdtar` with zstd
+support and `modinfo`. It writes three packages and `SHA256SUMS` under
+`dist/arch-packages/<version>/`. Set `PKGDEST` to a fresh output directory
+for a repeat build. No USERDATA build is required for this path.
 
 The builder caches the [generic AArch64 archive](https://archlinuxarm.org/platforms/armv8/generic)
 in `$WORK/downloads`, checks the detached signature against the published
@@ -458,7 +528,8 @@ and uses the target's pacman to remove the generic kernel, firmware bundle
 and extra applications. It performs a full upgrade with signed packages cached
 in `$WORK/packages`. The image keeps `base`, `archlinuxarm-keyring` and `nano`,
 plus `networkmanager` (including `nmcli` and `nmtui`), `wpa_supplicant`, `iw`,
-`usbutils`, `bash-completion`, `less`, `htop`, `tmux` and dependencies.
+`usbutils`, `bash-completion`, `less`, `htop`, `tmux`, `alsa-utils`,
+`alsa-ucm-conf` and dependencies.
 Set `ARCH_ARM_MIRROR` to another HTTPS mirror if needed. To refresh the base
 archive, remove both the archive and its `.sig` before rebuilding.
 
@@ -488,6 +559,7 @@ kernel source and the `out` directory selected in the BOOT step.
 python3 scripts/ci/test-fhd.py
 BUILD=/mnt/build python3 scripts/ci/test-power.py "$out/exynos9810-star2lte.dtb"
 bash scripts/ci/test-green-screen.sh
+bash scripts/ci/test-arch-audio.sh
 python3 scripts/ci/test-keyboard-transfer.py
 python3 scripts/ci/test-twrp-zip.py
 ```
@@ -506,7 +578,8 @@ unset IMAGE_PASSWORD
 
 The VM test needs Python 3 and `qemu-system-aarch64`. It boots an enlarged,
 disposable copy with the generic Arch kernel and checks login, filesystem
-growth, systemd, NetworkManager, DHCP, simulated Wi-Fi and typing on `tty1`
-with an emulated USB keyboard. QEMU cannot validate the phone's bootloader,
+growth, systemd, ALSA tools, module dependencies, NetworkManager, DHCP,
+simulated Wi-Fi and typing on `tty1` with an emulated USB keyboard.
+QEMU cannot validate the phone's bootloader, audio hardware, microSD slot,
 BCM4361 radio, Type-C controller, USB gadget or panel. See
 [third-party components](THIRD-PARTY.md) before redistribution.

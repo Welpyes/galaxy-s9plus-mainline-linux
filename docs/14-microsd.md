@@ -1,5 +1,9 @@
 # microSD
 
+The Arch console image includes the modules and starts `s9p-sd.service`.
+See [mounting a card on Arch](../README.md#microsd-slot). The measurements
+below are from the Ubuntu port.
+
 [`extras/microsd`](../extras/microsd/) makes the slot work: `s9p-sd-board`
 (src/sdcard) plus the kernel's own `dw_mmc-exynos` and `exfat`.
 
