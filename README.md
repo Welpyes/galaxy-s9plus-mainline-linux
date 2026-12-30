@@ -17,6 +17,48 @@ the phone cannot reliably resume. The kernel includes [USB keyboard](#usb-keyboa
 support. See [the original port](README.ubuntu.md) for its history,
 credits and Ubuntu-specific instructions.
 
+## Hardware compatibility
+
+This table covers the default **Arch Linux ARM console image** on `star2lte`.
+It reflects phone tests across Arch builds, including kernel `#19` for display
+switching. The Arch image skips the [Ubuntu extras](extras/README.md).
+
+✅ Working on the phone · 🟡 Partial or still under test ·
+❌ Unavailable in this image · ❓ Untested
+
+| Component | Status | Summary |
+|---|:---:|---|
+| Display | ✅ | **720 × 1480 by default**. [Switch to 1080 × 2220 or 1440 × 2960](#runtime-kms-boot-only-update) at 60 Hz without rebooting. |
+| Panel recovery | ✅ | [Automatic green-screen recovery](#first-boot) puts the panel to sleep for five seconds before `tty1` starts. |
+| Desktop | ❌ | Text console only. No desktop, display manager or on-screen keyboard. |
+| GPU | 🟡 | Panfrost detects the Mali-G72 MP18. Desktop acceleration remains untested on Arch. |
+| Storage | ✅ | Arch boots from the internal UFS 2.1 drive. The ext4 filesystem expands to fill USERDATA. |
+| microSD | ❌ | The internal slot needs a board driver omitted from Arch. TWRP can still read installer ZIPs from microSD. |
+| Touchscreen | 🟡 | The S6SY761 registers as an input device. Touch input at all three resolutions remains untested. |
+| Wi-Fi | ✅ | BCM4361 with `brcmfmac` and built-in firmware. Connect through [NetworkManager](#networking-from-the-console) using `nmtui` or `nmcli`. |
+| Bluetooth | ❌ | Bluetooth support is disabled in the console kernel. |
+| USB-C DisplayPort | ❌ | No external display output, including HDMI through a dock. |
+| USB host | ✅ | [USB keyboards](#usb-keyboard) work at `tty1` through an OTG adapter. Reconnecting the PC restores USB serial. |
+| USB-C dock | 🟡 | USB 2.0 hub support only. **Leave the dock’s charging input disconnected.** Simultaneous charging and host mode are unsupported. |
+| USB storage and Ethernet | ❓ | Drivers are built in. Physical drives and Ethernet adapters remain untested on Arch. |
+| USB device mode | ✅ | USB serial login at 115200 8N1. The image provides no USB network interface or SSH server. |
+| HDMI audio | ❌ | The console kernel has no audio support. |
+| Speaker | ❌ | The image omits the ABOX DSP and amplifier drivers. |
+| Headphone jack | ❌ | The CS47L93 audio codec driver is absent. |
+| Microphones | ❌ | No internal or headset microphone capture. |
+| Battery telemetry | ✅ | The fuel gauge reports charge, voltage and current. The pack thermistor supplies [temperature readings](#power-build-checks). |
+| Charging | 🟡 | MAX77705 USB charging works. Temperature cutoffs have been tested in simulation only. |
+| Vibration | ❌ | The haptic driver is absent. |
+| Notification LED | ❌ | No charging or battery status light. |
+| Buttons | 🟡 | GPIO keys register for power, volume and Bixby. Bixby maps to `KEY_CAMERA`. The console has no lock screen or power menu. |
+| CPU scaling | ✅ | Both CPU clusters use `schedutil`. The stability service sets a 1066 MHz minimum on the M3 cluster. |
+| Power management | 🟡 | Memory frequency scaling is active. Deep CPU idle is unavailable and suspend is disabled. |
+| Hardware watchdog | ✅ | The kernel arms the watchdog at boot. systemd takes over with a 30-second timeout. |
+| Cameras | ❌ | No photo or video capture. |
+| Mobile network | ❌ | The image omits the modem software. No LTE data, calls or SMS. |
+| Fingerprint reader | ❓ | Untested on Arch. |
+| Motion sensors | ❓ | Untested on Arch. |
+
 ## Flash
 
 ### Upgrade an existing Arch installation
