@@ -24,6 +24,12 @@ echo "--- USB 2.0 PHY (vendor CAL sequence for PHY revision 0x300) ---"
 install -m644 "$PROJ/src/usb/phy-exynos9810-usbdrd.c" "$SRC/drivers/phy/samsung/" || exit 1
 sed -i 's/\r$//' "$SRC/drivers/phy/samsung/phy-exynos9810-usbdrd.c"
 
+echo "--- Exynos9810 ADC and STAR2 battery thermistor ---"
+therm="$PROJ/src/power/star2lte-thermistor.patch"
+if ! git -C "$SRC" apply --reverse --check "$therm" 2>/dev/null; then
+	git -C "$SRC" apply "$therm" || exit 1
+fi
+
 echo "--- MAX77705 charger with charge_behaviour ---"
 # Replaces the upstream driver so userspace can stop/resume charging via
 # /sys/class/power_supply/max77705-charger/charge_behaviour. The src copy is
@@ -35,6 +41,9 @@ ref="$PROJ/src/reference/max77705_charger.c"     # torvalds/linux v7.1, unmodifi
 if ! cmp -s "$ref" "$SRC/drivers/power/supply/max77705_charger.c"; then
 	if cmp -s "$PROJ/src/soc/max77705_charger.c" "$SRC/drivers/power/supply/max77705_charger.c"; then
 		: # already installed by us
+	elif [[ $(sha256sum "$SRC/drivers/power/supply/max77705_charger.c" | cut -d' ' -f1) == \
+		671bf7101d885880146eeccc7f10b9c432c1260642ee547fb7d98764a2fe95d9 ]]; then
+		: # cached charge_behaviour driver from the dock build
 	else
 		echo "MAX77705 upstream driver drifted from the pinned reference —"
 		echo "update src/soc/max77705_charger.c before building."
@@ -66,20 +75,22 @@ grep -q '#define DRIVER_NAME	"exynos"' "$SRC/drivers/gpu/drm/sysfb/exynos-bootfb
 
 echo "--- ACPM mailbox (PMIC voltages), G3D stock clock, cpufreq ---"
 install -m644 "$PROJ/src/soc/s9p-acpm.c" "$PROJ/src/soc/s9p-g3d.c" \
+	"$PROJ/src/power/s9p-mif.c" \
 	"$SRC/drivers/soc/samsung/" || exit 1
 install -m644 "$PROJ/src/soc/s9p-acpm.h" "$SRC/include/linux/soc/samsung/" || exit 1
 install -m644 "$PROJ/src/cpufreq/s9p-cpufreq.c" "$SRC/drivers/cpufreq/" || exit 1
 sed -i 's/\r$//' "$SRC/drivers/soc/samsung/s9p-acpm.c" \
 	"$SRC/drivers/soc/samsung/s9p-g3d.c" \
+	"$SRC/drivers/soc/samsung/s9p-mif.c" \
 	"$SRC/include/linux/soc/samsung/s9p-acpm.h" \
 	"$SRC/drivers/cpufreq/s9p-cpufreq.c"
 
 echo "--- display: DECON scanout takeover ---"
 mkdir -p "$SRC/drivers/gpu/drm/s9p"
-install -m644 "$PROJ/src/gpu/drm/s9p/s9p-decon.c" \
+install -m644 "$PROJ/src/gpu/drm/s9p/"*.{c,h} \
 	"$PROJ/src/gpu/drm/s9p/Kconfig" \
 	"$PROJ/src/gpu/drm/s9p/Makefile" "$SRC/drivers/gpu/drm/s9p/" || exit 1
-sed -i 's/\r$//' "$SRC/drivers/gpu/drm/s9p/s9p-decon.c" \
+sed -i 's/\r$//' "$SRC/drivers/gpu/drm/s9p/"*.{c,h} \
 	"$SRC/drivers/gpu/drm/s9p/Kconfig" "$SRC/drivers/gpu/drm/s9p/Makefile"
 
 python3 "$PROJ/scripts/build/patch_tree.py" "$SRC" || exit 1

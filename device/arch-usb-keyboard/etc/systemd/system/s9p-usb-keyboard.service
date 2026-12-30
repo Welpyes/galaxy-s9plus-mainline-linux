@@ -1,0 +1,17 @@
+[Unit]
+Description=Galaxy S9+ USB host switching and USB keyboard
+ConditionFirmware=device-tree-compatible(samsung,star2lte)
+ConditionPathExists=!/var/lib/s9p-usb-keyboard/loading
+# Register ACM while DWC3 is still a peripheral, including cold boots with
+# an adapter plugged in. The gadget driver can rebind when the PC returns.
+After=usb-gadget.service
+
+[Service]
+Type=oneshot
+StateDirectory=s9p-usb-keyboard
+ExecStart=/usr/local/lib/s9p-usb-keyboard/load
+RemainAfterExit=yes
+TimeoutStartSec=25s
+
+[Install]
+WantedBy=multi-user.target

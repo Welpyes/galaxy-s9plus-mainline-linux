@@ -72,18 +72,212 @@ and the new ones appear a moment later -- the "first an artefact, then it
 loads" symptom.
 
     obj = to_drm_gem_dma_obj(fb->obj[0]);
-    s9p_decon_program_address(priv, obj->dma_addr);
+    s9p_decon_program_address(priv, obj->dma_addr, fb->pitches[0]);
     if (s9p_wait_shadow_idle(priv))
             drm_err_ratelimited(&priv->drm, "flip did not latch within 50 ms");
 
 **The poll period.** `SHADOW_POLL_US` is 250 us, not 10. At 10 us the wait
 alone was about 1600 wakeups per frame.
 
-**Panel power, not just backlight.** `s9p_panel_down()` sends DCS `0x28`
-(display off), waits 20 ms, then DCS `0x10` (sleep in) and waits 120 ms;
-`s9p_panel_up()` reverses it. Switchable with the `panel_sleep` module
-parameter, default on. Without the sleep-in the panel supply stays up and the
-backlight is visibly glowing on a screen that is meant to be off.
+**Panel power.** The Arch TTY build sets `s9p_decon.panel_sleep=0` for normal
+blanking. DCS `0x28` (display off) alone left the tested panel green even
+when the kernel reported successful recovery. `s9p-green-screen.service`
+temporarily enables full panel sleep for five seconds, unblanks before
+`tty1` starts and restores the original setting. A timeout during display off
+still allows a wake, and the driver retries a timed-out display on once.
+
+With `s9p_decon.panel_sleep=1`, blanking sends a black frame, `0x28` and
+then `0x10` (sleep in) after 20 ms. On wake from sleep, the calibrated
+driver resets the panel (`gpa3-4`), restores
+DSC and the display settings, then checks the ready signal (`gpg2-2`).
+DECON queues the first frame before the driver turns the display on.
+
+### STAR2 runtime display modes
+
+The stable build and driver default to `s9p_decon.resolution=720`. The early
+framebuffer stays native until DECON takes over. A successful handover exposes
+all three 60 Hz modes to atomic KMS clients. The initial mode is also the
+preferred connector mode and stays preferred across runtime changes.
+`PANEL_RESOLUTION=1080` overrides the preference at build time. An explicit
+`PANEL_RESOLUTION=1440` selects the native-only recovery path.
+
+| Mode | Frame | Slice per encoder | Compressed width per encoder | DSIM LP reference | Scaler byte |
+|---|---|---|---|---|---|
+| 1 | 1440 × 2960 | 720 × 40 | 240 | `0x0ea0` | `0x01` |
+| 2 | 1080 × 2220 | 540 × 30 | 180 | `0x14ef` | `0x02` |
+| 3 | 720 × 1480 | 360 × 74 | 120 | `0x1b77` | `0x00` |
+
+Samsung's `s6e3ha8_star2_ddi` device tree node, PPS height `0x05c8` and
+inclusive PASET end `0x05c7` agree on 1480 rows. The panel header's comment
+giving 1048 rows is a typo. At 32 bits per pixel, a packed 720p image takes
+one quarter of the native framebuffer bytes. The panel still drives the full
+physical array and the host retains its clock settings.
+
+Only identified STAR2 panels `0x911443` and `0x911453` qualify. The driver checks
+the active route before reading the two DSC encoders or G0 preprocessor.
+Samsung's `dpu_dma_type_to_channel()` maps G0 to CHMAP 5. The DT adds only the
+G0 preprocessor page at `0x16021000`. A different channel, missing resource
+or unexpected geometry at probe keeps native scanout. The driver never scans DPPs.
+It drains pending shadow requests, masks the TE trigger, waits for DECON, IDMA
+and DPP to idle, then saves every changed field.
+It then clears DECON's per-frame enable, requests a global update and waits
+for RUN_STATUS to clear before writing OUTFIFO's unshadowed size registers.
+Masking TE alone does not stop the controller. Restart sets both enable bits,
+publishes the global/window update, waits for RUN_STATUS and only then unmasks
+TE, following Samsung's `decon_reg_start()`. If a per-frame stop times out,
+the transaction tries the vendor's instant-stop sequence without resetting or
+discarding the inherited route. This also lets rollback attempt to stop a
+failed transfer rather than only waiting for it to become idle.
+Samsung's panel sequence sends the requested PPS, CASET/PASET and scaler command.
+The host transaction updates both DSC encoders, OUTFIFO, blender, DSIM and the
+active IDMA and DPP geometry, preserving unrelated register bits and the inherited route.
+
+The panel PPS describes the full picture. Each host encoder describes half
+the picture, with one slice across its width. The host keeps
+Samsung's pre-VESA-SCR-v4 encoder delay rather than copying the decoder delay.
+A permanent black buffer covers a full native frame plus 64 bytes. The first
+transfer uses its base address. Two more submissions switch to base + 64 and
+back to verify the normal flip path before accepting any new mode.
+Global and window shadow requests publish the change together; completion
+requires a latched update, fresh DSIM raw frame-done status and the new active
+DMA source size, cropped size and matching DPP size. The transaction acknowledges
+only DSIM's frame-done flag before
+restarting, so a flag left by an earlier transfer cannot certify the new frame.
+It does not depend on DECON's pending register: probe disables DECON observation
+interrupts before switching, and an enabled IRQ handler can also acknowledge
+DECON's pending bit before a polling reader sees it. Unrelated DSIM status bits
+remain intact, and the same completion check protects rollback.
+The check also requires the active DMA source address to match and DMA, DPP and
+DECON to become idle. DSIM status alone cannot certify a still-busy pipeline.
+After a switch error the driver attempts to restore the previous panel commands,
+host fields, DMA address and pitch. A failed restore masks the trigger. At boot
+this prevents DRM registration; at runtime further commits fail with `EIO`.
+Failure logs distinguish controller start, shadow latch, DSIM frame completion and
+active DMA geometry timeouts. They include the validated route's DECON,
+DECON interrupt-enable, DSIM, DMA and DPP status without probing other channels.
+
+The DRM connector reports exact timings without CVT rounding 1080 down to
+1072. Atomic checks validate the requested mode and a full-size, linear
+XRGB8888 primary buffer without touching hardware. Offsets, cropping, custom
+timings and DMA addresses outside the 32-bit range are rejected. With DSU
+active, IDMA source width follows the pitch in pixels, including row padding.
+The DMA crop and DPP use the visible width. Only the native-only fallback
+retains the inherited packed, address-only flip path.
+
+For a geometry change, the driver prepares the new plane, drains the prior
+commit and checks that the active DMA banks match the pinned old framebuffer.
+It holds the panel mutex across host and panel changes so a brightness update
+cannot interleave DSIM commands. The driver verifies the three transfers on
+black before swapping DRM state. A failed transaction can therefore return an
+error to the caller while DRM still owns the previous frame. This verification
+runs synchronously even for a nonblocking modeset. The nonblocking worker
+waits for rendering before submitting the new primary and completing the flip
+event. Ordinary page flips use the standard atomic helper.
+
+An active-to-active modeset keeps the panel awake. A real disable parks DSU
+on the permanent black buffer so a later wake cannot restore a released client
+buffer. Full-sleep restart uses the last selected PPS, scaler and address window
+for green-screen recovery. Native runtime selection restores the bootloader's
+DSIM LP reference and uses the same DSU submission path as the two lower modes.
+
+The panel bytes and sequence come from `s6e3ha8_star2_a3_s0_panel.h`, and host
+fields follow Samsung's `dpu_9810/{dsu,decon_reg,dsim_reg,dpp_reg}.c` at donor commit
+`388269c371ebbac9be1dc3f51df9c200622cba74`. Run
+`python3 scripts/ci/test-fhd.py` for simulated switching, each panel command
+failure, rollback, native retention, framebuffer checks and repeated full-sleep
+recovery. The simulation covers masked or consumed DECON completion interrupts,
+stale DSIM flag rejection and missing fresh link completion, including rollback.
+On a STAR2 panel (`911443`), kernel `#19` booted at 720 × 1480, completed
+all six directed transitions in one boot and restored the original console
+framebuffer. The [live test](../scripts/ci/test-kms.c) checked flip events,
+CRTC readback and a padded 4352-byte pitch at 1080 × 2220. Each switch logged
+three verified transfers. Full-sleep recovery also succeeded. Desktop
+compositors and power savings still need separate tests.
+
+#### Boot-time test history
+
+The first four images
+failed to sustain 1080p on the phone. Test2 latched both
+requested DMA geometries but failed its DECON frame-done check during switching
+and native restoration. Its DSIM flag was set, but may have been stale. Test3
+changes the completion source.
+Two saved test3 journals (`#14`) report a verified switch, then a failed first
+normal panel frame, vblank timeouts and stuck flips during fbcon registration.
+Both reached early userspace, but neither journal records USB serial setup or a
+final panic explaining why logging stopped.
+
+In test3 the transaction used global and window updates, but the normal path
+used a window update without restarting DECON. That handoff is the first proven
+failure boundary, not yet a proven root cause. No status snapshot survives from
+the failed normal transfer. The old simulation did not execute the normal
+pipe-enable or address-update functions.
+
+Test4 uses `s9p_fhd_queue_frame()` for FHD pipe-enable, page flips and a two-frame
+preflight before DRM registration. The helper follows Samsung's normal frame
+submission: mask TE, write both source addresses, rearm both DECON enable bits,
+publish global and window updates, wait for RUN_STATUS, then unmask TE. FHD
+shadow waits include both global and window bits. Native mode retains its
+existing window-only address submission and does not call the new helper.
+
+After the initial modeset, preflight switches the black-buffer address by 64
+bytes and back. The native-sized allocation covers both FHD images. Both normal
+submissions must complete, latch the expected source, and become idle before
+the driver registers DRM. Failures enter native rollback while the original
+native register snapshot is still available, rather than entering fbcon's long
+commit waits. Failure snapshots include active DMA IRQ/base, DECON extra pending,
+frame count and TE count. Native restoration can still fail on hardware.
+
+On the phone, test4 (`#15`) stalled before either follow-up submission. DSIM
+reported a fresh completion, with `active_size=08ac0438` and `shadow=00000000`.
+DECON stayed busy (`global=00000113`), as did IDMA (`dma=00000004`). The driver
+used instant stop and successfully restored 1440 × 2960. The green-screen
+service succeeded. This established that the first transfer itself stalled.
+
+Test5 addresses an omission in all four previous builds. Samsung's
+`dpp_reg_set_size()` updates `IDMA_IMG_SIZE` at `0x16071018` and separately
+`DPP_IMG_SIZE` at `0x16021018`, even on G0 without scaling. The earlier code
+updated the first register only. Leaving the preprocessor expecting a native
+frame could explain why the smaller DMA transfer never drained. Test4 did not
+record the DPP registers, so its exact failure state remains unknown.
+Test5 includes the DPP size in the snapshot, update and rollback. Its diagnostic
+log includes DPP status, IRQ and size, plus the active DMA crop.
+
+Test5 worked on the phone with panel ID `911443`. Kernel `#16` reported
+720 × 1480 with stride 2880, and `#17` reported 1080 × 2220 with stride 4320.
+Both logs confirmed three verified transfers, successful full-sleep recovery
+and zero failed services. Each kernel exposed only its boot-time mode.
+
+The runtime regression exercises all six directed transitions using the real
+driver functions with simulated DRM helpers, registers and panel transport.
+It checks rollback from padded buffers, stalled DPP, command errors, repeated
+flips, full sleep and nonblocking completion. For physical validation, follow
+the [KMS test instructions](../README.md#runtime-kms-boot-only-update).
+
+### Galaxy S9+ panel recovery and brightness
+
+`s9p-panel.c` reads the S6E3HA8 panel's factory calibration over DSIM0.
+`s9p-dimming.c` generates the 74 STAR2_A3_S0 gamma settings for the
+0–1023 Linux backlight range. If setup fails, the driver keeps the
+bootloader brightness and uses the original short commands for blanking.
+
+Green-screen recovery defaults to on at boot and on each display wake.
+It cycles through the panel's low-power mode, waits 16.7 ms and 126 ms
+at the two stages, then restores the current brightness. A failed recovery
+logs a warning and the driver still attempts to turn the display on.
+This is an experimental workaround for affected panels.
+
+On Arch, run these commands over USB serial. The boot service enables the
+workaround on every invocation. Check the panel visually after the cycle.
+
+```bash
+systemctl restart s9p-green-screen.service
+cat /sys/class/backlight/panel/{brightness,max_brightness,fix_green_screen}
+journalctl -k -b | grep -Ei 'STAR2? |panel|green-screen'
+```
+
+If the internal screen stays dark, save the kernel log over USB serial.
+From TWRP, restore the previous wrapped uniLoader boot image to BOOT.
+Keep the existing USERDATA partition.
 
 ## GPU -- src/soc/s9p-g3d.c
 
@@ -185,15 +379,95 @@ so there is no firmware-loading race at boot.
 
 ## USB -- src/usb/phy-exynos9810-usbdrd.c
 
-The vendor CAL sequence for PHY revision `0x300`. With `GADGET=configfs` the
-gadget provides an ACM console (`getty` on `ttyGS0`) and an NCM network
-interface; the phone is `172.16.42.1` and serves DHCP to the host.
+The PHY uses Samsung's CAL sequence for revision `0x300`. DWC3 calls
+`s9p_usbphy_set_mode()` on role changes to select the host or device
+pull-downs, VBUS inputs and tuning. Arch configures only an ACM console
+(`getty` on `ttyGS0`). The legacy Ubuntu image also provides NCM networking.
 
 ## MUIC -- src/soc/s9p-max77705-muic.c
 
-TWRP resets the MAX77705, which leaves the charger input limit at 375 mA --
-low enough that the phone discharges while plugged into a PC. The limit is
-set by `s9p-charger`, below.
+The Arch kernel polls the MAX77705 CC state every 50 ms during transitions,
+read errors and host operation. After two matching samples with an empty
+port or an established, powered sink, it polls every 200 ms. This cuts the
+two status reads from a nominal 40 to 10 reads per second in those states.
+The longer interval can add up to 150 ms to first detection of a new cable.
+It normally waits for the source role before enabling the charger boost.
+On `star2lte` with USBC hardware `0x13` and firmware `0x32`, the tested
+passive OTG adapter reported the source role only after VBUS rose. Waiting
+for that role first left the keyboard unpowered indefinitely.
+
+On this revision, `BC_STATUS=01` with `CC_STATUS0=40`, `80`, `48` or `88`
+and clear `CC_STATUS1` must persist for 200 ms. The driver routes D+/D− to the AP and
+rechecks the connector, VBUS detector, voltage ADC and charger input before
+enabling boost. The MCU has 200 ms to confirm the source role on the same
+pin. A failed confirmation cuts power and requires a detach before retrying.
+The driver requests DWC3 host mode only after confirmation. Detaching turns
+off the boost and restores peripheral mode.
+
+A multifunction USB-C dock (USB 2.0 hub `1a40:0101`, card reader `1908:0226`)
+held `CC_STATUS0=48` and `BC_STATUS=01` for about 41 seconds on the phone.
+The previous driver never enabled VBUS. Bit 3 of `CC_STATUS0` reports VCONN.
+The dock build accepts this bit on either pin and allows it to change during
+source confirmation. The debounce and final pre-boost check still compare
+the full byte. Simulated register tests cover both orientations; verify on
+the phone with `lsusb -t` and `lsusb` with a keyboard connected to the dock.
+This change covers USB 2.0 host mode only. Leave the dock's charging input
+disconnected; simultaneous charging and USB host mode are unsupported.
+
+On the phone, the first trial saw `40` change to `42` after boost. The
+final driver, tested as a temporary module with the plug reversed, logged:
+
+```text
+[ 1830.779553] s9p-otg-trial 1-0025: CC_STATUS0 80
+[ 1831.028946] s9p-otg-trial 1-0025: VBUS on
+[ 1831.047771] s9p-otg-trial 1-0025: requested USB role host
+[ 1831.103536] s9p-otg-trial 1-0025: CC_STATUS0 82
+[ 1832.132170] hid-generic 0003:1A2C:2124.0003: input,hidraw0: USB HID v1.10 Keyboard [SEM USB Keyboard] on usb-xhci-hcd.2.auto-1/input0
+[ 1855.236138] s9p-otg-trial 1-0025: VBUS off
+[ 1855.236264] s9p-otg-trial 1-0025: requested USB role device
+```
+
+Typing at `tty1` and reconnecting USB serial worked in both trials. The
+built-in driver logs as `s9p-max77705-muic`. Leave the old `s9p-usbc` and
+`s9p-usbhost` modules unloaded. The following charge-limit service is specific
+to Ubuntu.
+
+## Arch battery temperature and memory clock
+
+The dock kernel reported 33.0 °C in all 61 USB-powered samples over five
+minutes. The gauge temperature register alone could not verify pack
+temperature. `src/power/star2lte-thermistor.patch` adds the Exynos9810 ADC
+variant and lets the MAX77705 gauge driver read CMGP channel 4 directly.
+The board opens PCLK_S0 at `0x14202018` before ADC probe. Its 23-point
+STAR2 curve converts 12-bit codes to tenths of a degree Celsius. A failed
+conversion or an out-of-range code returns `ENODATA`. The driver writes
+the sample back for gauge compensation only when the firmware has selected
+external temperature mode. The CPU guard retains any active thermal cap
+on a failed sample. It still starts limiting at 43 and 46 °C.
+
+The MAX77705 charger starts in buck-only mode. The monitor checks the pack
+every five seconds and requests a charge stop at or below 0 °C, at or above
+45 °C, or on sensor loss. Starting or resuming requires a valid 5–41 °C
+sample, external power and no OTG boost. It retries missing measurements
+and PMIC errors after one second. The `CHG` gate in `CNFG_00` is separate
+from the user's `CHG_EN` setting in `CNFG_09`. `auto` permits charging
+when both gates allow it. Starting OTG clears `CHG` in the boost write.
+The monitor never raises current limits. A PMIC write failure can prevent a
+requested stop; treat a `cannot apply charge protection` log as a fault.
+
+The built-in `s9p-mif` governor waits 30 seconds before requesting the
+1794 MHz boot rate over ACPM channel 0. After confirmation and at least
+one second of low demand, memory can drop to 421 MHz. The deferrable
+timer lets an idle CPU sleep through sampling periods. Active G3D requests
+full bandwidth before Panfrost resumes. The PLL's cached resume rate remains
+visible in `s9p_g3d/parameters/cur_khz` even when the domain is off.
+The console build skips the gated DECON2 registers. An invalid firmware
+reply or timeout sets `faulted` to `Y` and restricts further requests to
+the boot rate. A reboot notifier also requests this rate before ACPM parks.
+
+The Arch build leaves deep CPU idle, idle voltage reductions and forced
+power-off of other domains disabled. The [older desktop measurements](05-performance.md#6-idle-power----measured-at-the-battery)
+cover different settings. The Arch build still needs battery-only readings.
 
 ## Charger input limit -- device/base/usr/local/sbin/s9p-charger
 
@@ -229,7 +503,7 @@ server, `src/soc/max77705_charger.c` replaces the pristine upstream file during
 `POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR` property:
 
     /sys/class/power_supply/max77705-charger/charge_behaviour
-        auto              charging enabled (CHG_EN = 1)
+        auto              charging allowed by the user (CHG_EN = 1)
         inhibit-charge    charging stopped in the IC (CHG_EN = 0)
 
 The property maps straight onto the `CHG_EN` regmap field the driver already

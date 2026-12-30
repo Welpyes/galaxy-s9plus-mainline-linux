@@ -9,6 +9,12 @@
 
 #include <linux/types.h>
 
+#ifdef CONFIG_S9P_MIF
+void s9p_mif_gpu_wake(void);
+#else
+static inline void s9p_mif_gpu_wake(void) { }
+#endif
+
 #ifdef CONFIG_S9P_ACPM
 
 int s9p_acpm_pmic_read(u8 reg, u8 *val);

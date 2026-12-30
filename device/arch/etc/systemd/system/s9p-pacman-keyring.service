@@ -1,0 +1,13 @@
+[Unit]
+Description=Initialize the local Arch Linux ARM package keyring
+ConditionPathExists=!/etc/pacman.d/gnupg/.s9p-initialized
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/pacman-key --init
+ExecStart=/usr/bin/pacman-key --populate archlinuxarm
+ExecStart=/usr/bin/touch /etc/pacman.d/gnupg/.s9p-initialized
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

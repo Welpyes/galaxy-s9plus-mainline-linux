@@ -21,6 +21,9 @@
  *   USB-C monitor running (DECON2) -> at least display_khz
  *   otherwise min_khz
  *
+ * The built-in TTY version has no external display. It keeps the full
+ * memory clock for active G3D, requesting it before Panfrost resumes.
+ *
  * Idle saving measured at the battery: 165 mW at 421 MHz against 1794 MHz.
  * Before a reboot the memory goes back to 1794 MHz, the level sboot and TWRP
  * expect to find.
@@ -39,10 +42,9 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/reboot.h>
+#include <linux/soc/samsung/s9p-acpm.h>
 #include <linux/tick.h>
 #include <linux/workqueue.h>
-
-unsigned int s9p_g3d_get_khz(void);
 
 #define MBOX_PHYS	0x14100000
 #define SRAM_PHYS	0x02039000
@@ -83,6 +85,8 @@ static DEFINE_MUTEX(lock);
 static u32 tx_rear, tx_front, tx_base, rx_rear, rx_front, rx_base, q_len, q_elem;
 static u32 seq = 1;
 static bool stopped;
+static bool started, faulted;
+module_param(faulted, bool, 0444);
 
 static u32 sr(u32 off)
 {
@@ -94,11 +98,18 @@ static void sw(u32 off, u32 v)
 	writel_relaxed(v, sram + off - SRAM_MAP_OFF);
 }
 
+static bool sram_range(u32 off, u64 bytes)
+{
+	return off >= SRAM_MAP_OFF && !(off & 3) && off + bytes <= SRAM_SIZE;
+}
+
 /* struct ipc_channel: id, field, owner, type, then channel_info (see s9p-acpm) */
 static int find_channel(void)
 {
 	u32 table = sr(INITDATA + 2 * 4), n = sr(INITDATA + 6 * 4), i;
 
+	if (!sram_range(table, (u64)n * 18 * 4))
+		return -EINVAL;
 	for (i = 0; i < n; i++) {
 		u32 b = table + i * 18 * 4;
 
@@ -113,7 +124,13 @@ static int find_channel(void)
 		rx_base = sr(b + 12 * 4);
 		q_len = sr(b + 13 * 4);
 		q_elem = sr(b + 14 * 4);
-		return q_len >= 2 && q_elem >= 16 ? 0 : -EINVAL;
+		if (q_len < 2 || q_elem < 16 || q_elem & 3 ||
+		    !sram_range(tx_front, 4) || !sram_range(tx_rear, 4) ||
+		    !sram_range(rx_front, 4) || !sram_range(rx_rear, 4) ||
+		    !sram_range(tx_base, (u64)q_len * q_elem) ||
+		    !sram_range(rx_base, (u64)q_len * q_elem))
+			return -EINVAL;
+		return 0;
 	}
 	return -ENODEV;
 }
@@ -121,10 +138,14 @@ static int find_channel(void)
 /* empty the reply ring; return the answer to @want if it is there */
 static bool drain(u32 want, u32 *out)
 {
-	u32 front = sr(rx_front), i, k;
+	u32 front = sr(rx_front), rear = sr(rx_rear), i, k;
 	bool found = false;
 
-	for (i = sr(rx_rear); i != front; i = (i + 1) % q_len) {
+	if (front >= q_len || rear >= q_len)
+		return false;
+	/* Observe the firmware's new front index before reading its reply. */
+	rmb();
+	for (i = rear; i != front; i = (i + 1) % q_len) {
 		if (((sr(rx_base + q_elem * i) >> SEQ_SHIFT) & 0x3f) == want) {
 			for (k = 0; k < 4; k++)
 				out[k] = sr(rx_base + q_elem * i + 4 * k);
@@ -146,6 +167,9 @@ static int acpm_xfer(u32 *cmd)
 	cmd[0] = (cmd[0] & ~(0x3f << SEQ_SHIFT)) | (seq << SEQ_SHIFT);
 
 	front = sr(tx_front);
+	if (front >= q_len || sr(tx_rear) >= q_len ||
+	    sr(rx_front) >= q_len || sr(rx_rear) >= q_len)
+		return -EIO;
 	nxt = (front + 1) % q_len;
 	t0 = ktime_get();
 	while (nxt == sr(tx_rear)) {
@@ -177,22 +201,51 @@ static int mif_set(unsigned int khz)
 	int ret;
 
 	mutex_lock(&lock);
-	if (stopped && khz != MIF_MAX) {
+	if (READ_ONCE(stopped) && khz != MIF_MAX) {
 		mutex_unlock(&lock);
 		return -ESHUTDOWN;
+	}
+	/* A resume may have raced the previous sample. Keep the built-in
+	 * governor at full bandwidth throughout an active GPU session.
+	 */
+	if (faulted || (IS_ENABLED(CONFIG_S9P_MIF) && s9p_g3d_get_khz())) {
+		khz = MIF_MAX;
+		cmd[1] = khz;
+	}
+	if (khz == cur_khz && !READ_ONCE(stopped)) {
+		mutex_unlock(&lock);
+		return 0;
 	}
 	ret = acpm_xfer(cmd);
 	if (!ret && cmd[1] != khz)
 		ret = -EIO;
 	if (!ret) {
-		cur_khz = khz;
+		WRITE_ONCE(cur_khz, khz);
 		changes++;
+	} else {
+		/* A timed-out request might have taken effect. Only request
+		 * the boot rate from now on, even if the next reply succeeds.
+		 */
+		WRITE_ONCE(cur_khz, 0);
+		WRITE_ONCE(faulted, true);
 	}
 	mutex_unlock(&lock);
 	if (ret)
 		pr_warn_ratelimited("s9p-mif: %u kHz: %d\n", khz, ret);
 	return ret;
 }
+
+#ifdef CONFIG_S9P_MIF
+/* Called under g3d_lock before genpd returns control to Panfrost. The
+ * inverse path (mif_set sampling the GPU) must never take g3d_lock.
+ */
+void s9p_mif_gpu_wake(void)
+{
+	/* Pair with mif_work's publication of the initialized mailbox. */
+	if (smp_load_acquire(&started) && !READ_ONCE(stopped))
+		mif_set(MIF_MAX);
+}
+#endif
 
 /* the lowest table level at or above @khz */
 static unsigned int level_for(unsigned int khz)
@@ -221,8 +274,13 @@ static unsigned int busy_milli(void)
 
 	for_each_online_cpu(cpu) {
 		u64 wall, idle = get_cpu_idle_time_us(cpu, &wall);
-		u64 dw = wall - last_wall[cpu], di = idle - last_idle[cpu];
+		u64 dw, di;
 
+		if (idle == U64_MAX)
+			return 2000;
+		dw = wall - last_wall[cpu];
+		/* A concurrent iowait update can move the idle counter back. */
+		di = idle >= last_idle[cpu] ? idle - last_idle[cpu] : 0;
 		if (last_wall[cpu] && dw)
 			busy += 1000 - min_t(u64, 1000, div64_u64(di * 1000, dw));
 		last_wall[cpu] = wall;
@@ -237,7 +295,7 @@ static unsigned int demand(void)
 	unsigned int now = busy_milli(), gpu = s9p_g3d_get_khz(), want = min_khz;
 	/* two periods (100 ms): a process start alone does not move the memory */
 	unsigned int busy = min(now, prev_busy);
-	bool disp = readl_relaxed(decon2) & DECON_RUN;
+	bool disp = decon2 && (readl_relaxed(decon2) & DECON_RUN);
 
 	if (busy >= 2000)
 		want = max(want, 1794000u);
@@ -253,6 +311,8 @@ static unsigned int demand(void)
 		want = max(want, display_khz);
 	prev_busy = now;
 	snprintf(why, sizeof(why), "busy %u gpu %u disp %d", busy, gpu, disp);
+	if (IS_ENABLED(CONFIG_S9P_MIF) && gpu)
+		return MIF_MAX;
 	return level_for(min(want, max_khz));
 }
 
@@ -260,31 +320,43 @@ static unsigned int demand(void)
 #define DOWN_HOLD_MS	1000
 
 static void mif_work(struct work_struct *w);
-static DECLARE_DELAYED_WORK(mif_dwork, mif_work);
+static DECLARE_DEFERRABLE_WORK(mif_dwork, mif_work);
 static ktime_t last_up;
 
 static void mif_work(struct work_struct *w)
 {
-	unsigned int want = enable ? demand() : level_for(max_khz);
+	unsigned int rate = READ_ONCE(cur_khz), want;
+	unsigned int delay = PERIOD_MS;
 
-	if (want > cur_khz) {
+	if (!rate || READ_ONCE(faulted) || !READ_ONCE(enable))
+		want = MIF_MAX;
+	else
+		want = demand();
+	if (want > rate) {
 		mif_set(want);
 		last_up = ktime_get();
-	} else if (want < cur_khz &&
+	} else if (want < rate &&
 		   ktime_ms_delta(ktime_get(), last_up) >= DOWN_HOLD_MS) {
-		mif_set(want);
-	} else if (want == cur_khz) {
+		if (mif_set(want) && !READ_ONCE(stopped))
+			mif_set(MIF_MAX);
+	} else if (want == rate) {
 		last_up = ktime_get();
 	}
-	if (!stopped)
-		schedule_delayed_work_on(0, &mif_dwork, msecs_to_jiffies(PERIOD_MS));
+	if (!rate)
+		/* Publish the mailbox to GPU wake after the first transaction. */
+		smp_store_release(&started, true);
+	if (READ_ONCE(faulted) || !READ_ONCE(enable))
+		delay = 1000;
+	if (!READ_ONCE(stopped))
+		schedule_delayed_work_on(0, &mif_dwork, msecs_to_jiffies(delay));
 }
 
 static int mif_reboot(struct notifier_block *nb, unsigned long action, void *data)
 {
-	stopped = true;
+	WRITE_ONCE(stopped, true);
 	cancel_delayed_work_sync(&mif_dwork);
-	mif_set(MIF_MAX);
+	if (mif_set(MIF_MAX))
+		mif_set(MIF_MAX);
 	return NOTIFY_DONE;
 }
 
@@ -297,27 +369,33 @@ static int __init s9p_mif_init(void)
 {
 	int ret;
 
-	if (!of_machine_is_compatible("samsung,exynos9810"))
+	if (!of_machine_is_compatible("samsung,star2lte"))
 		return -ENODEV;
 	mbox = ioremap(MBOX_PHYS, 0x1000);
 	sram = ioremap(SRAM_PHYS + SRAM_MAP_OFF, SRAM_SIZE - SRAM_MAP_OFF);
-	decon2 = ioremap(DECON2_PHYS, 0x1000);
 	ret = -ENOMEM;
-	if (!mbox || !sram || !decon2)
+	if (!mbox || !sram)
 		goto err;
+	/* The console kernel never opens DECON2's APB gate. Accessing the
+	 * display registers with the bus gated can hang the entire SoC.
+	 */
+	if (!IS_ENABLED(CONFIG_S9P_MIF)) {
+		decon2 = ioremap(DECON2_PHYS, 0x1000);
+		if (!decon2)
+			goto err;
+	}
 	ret = find_channel();
 	if (ret) {
 		pr_err("s9p-mif: no ACPM channel %d\n", DVFS_CHANNEL);
 		goto err;
 	}
-	/* sboot's level; the first answer confirms the firmware listens */
-	cur_khz = MIF_MAX;
-	ret = mif_set(MIF_MAX);
+	ret = register_reboot_notifier(&reboot_nb);
 	if (ret)
 		goto err;
-	register_reboot_notifier(&reboot_nb);
-	last_up = ktime_get();
-	schedule_delayed_work_on(0, &mif_dwork, HZ);
+	/* Keep sboot's rate through startup. The first work item confirms
+	 * MIF_MAX with the firmware before the first downward transition.
+	 */
+	schedule_delayed_work_on(0, &mif_dwork, IS_ENABLED(CONFIG_S9P_MIF) ? 30 * HZ : HZ);
 	pr_info("s9p-mif: ACPM channel %d (q_len %u), %u..%u kHz\n",
 		DVFS_CHANNEL, q_len, min_khz, max_khz);
 	return 0;
@@ -334,10 +412,11 @@ err:
 static void __exit s9p_mif_exit(void)
 {
 	unregister_reboot_notifier(&reboot_nb);
-	stopped = true;
+	WRITE_ONCE(stopped, true);
 	cancel_delayed_work_sync(&mif_dwork);
 	mif_set(MIF_MAX);
-	iounmap(decon2);
+	if (decon2)
+		iounmap(decon2);
 	iounmap(sram);
 	iounmap(mbox);
 }

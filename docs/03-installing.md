@@ -1,5 +1,8 @@
 # Installing
 
+For the Arch Linux ARM console image, follow [the Arch instructions](../README.md#flash).
+The image names, login and networking instructions below describe the legacy Ubuntu desktop build.
+
 ## What has to be true first
 
 1. **Bootloader unlocked** and `KG STATE: Normal` in download mode.

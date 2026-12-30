@@ -23,7 +23,7 @@ log() {
 devmem 0x14060808 32 0x12345678 2>/dev/null
 devmem 0x1406080c 32 0x12345674 2>/dev/null
 
-log "===== S9+ MAINLINE $(uname -r) booting Ubuntu ====="
+log "===== S9+ MAINLINE $(uname -r) booting USERDATA ====="
 
 # s9p_testrun=N on the command line: this is a test boot. A deadman in the
 # initramfs brings the phone back to TWRP N+120 s after boot whatever happens
@@ -106,7 +106,7 @@ mkdir -p /root/var/log
 	dmesg
 } > /root/var/log/s9p-boot.log 2>&1
 log "udc: $(ls /sys/class/udc 2>/dev/null) i2c: $(echo $(ls /sys/bus/i2c/devices 2>/dev/null))"
-log "switching to the Ubuntu rootfs"
+log "switching to /sbin/init on USERDATA"
 mount --move /proc /root/proc 2>/dev/null
 mount --move /sys /root/sys 2>/dev/null
 mount --move /dev /root/dev 2>/dev/null

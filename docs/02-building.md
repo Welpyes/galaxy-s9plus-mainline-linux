@@ -1,5 +1,9 @@
 # Building
 
+For the complete Arch Linux ARM build, including USERDATA, the TWRP ZIPs and
+tests, start with [Build](../README.md#build). This page covers the shared
+kernel toolchain, the boot image and the separate Ubuntu image.
+
 ## Build host
 
 Any Linux with an aarch64 cross toolchain, run as root (the scripts mount
@@ -62,7 +66,7 @@ Output lands in `dist/m71-<UTC timestamp>/`:
 
 | File | |
 |---|---|
-| `boot.img` | the flashable Samsung boot image (`SEANDROIDENFORCE` appended) |
+| `boot.img` | raw Samsung boot image (`SEANDROIDENFORCE` appended); flash only the wrapped image in `dist/uniloader/` |
 | `Image`, `vmlinux`, `System.map` | the kernel |
 | `dt.img` | the DTBH table sboot expects |
 | `exynos9810-star2lte.dts/.dtb` | the device tree as it was actually built |
@@ -89,9 +93,10 @@ All of them are environment variables.
 | `UFS=1` | enable the UFS node. Off by default: reading an unpowered block is a bus hang, not an error |
 | `GPU=1` | enable the Mali node, same reasoning |
 | `DECON=1` | let the DECON scanout driver take the display over from the bootloader framebuffer |
+| `PANEL_RESOLUTION=720` | `build_stable.sh` defaults to 720p with runtime KMS switching. `1080` changes the preference; `1440` selects native-only recovery. |
 | `WLAN=1` | build `brcmfmac` in and embed the BCM4361 firmware and the regulatory database |
 | `GADGET=configfs` | USB configfs gadget: ACM console plus NCM network |
-| `INIT=boot` | build the image that hands over to Ubuntu on `USERDATA`. Without it you get the probe image, which reports and then panics on purpose |
+| `INIT=boot` | build the image that hands over to `/sbin/init` on `USERDATA`. Without it you get the probe image, which reports and then panics on purpose |
 | `NOFB=1` | drop the bootloader framebuffer node, for bisecting the display stack |
 | `FRESH_CONFIG=1` | start from `defconfig` again |
 | `POKE=ufs,gpu` | let the probe image read those blocks' registers directly |
@@ -172,8 +177,13 @@ other `ARCH_*` and the subsystems this phone does not have.
 
 ## Building the root filesystem
 
+See the [Arch Linux ARM build and test instructions](../README.md#build).
+The console image uses the stable kernel's built-in drivers. It needs no extras.
+
+### Legacy Ubuntu image
+
 ```bash
-sudo image/build-image.sh
+sudo image/build-ubuntu.sh
 ```
 
 Builds the Ubuntu 24.04 root filesystem from scratch: debootstrap, the common

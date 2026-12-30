@@ -1,0 +1,49 @@
+#!/bin/bash
+# fbdev powerdown disables the DRM pipeline. Re-enabling it runs the
+# calibrated STAR recovery in s9p_panel_enable(), even without a compositor.
+set -eu
+sys=${SYSFS_ROOT:-/sys}
+panel=$sys/class/backlight/panel
+fix=$panel/fix_green_screen
+mode=$sys/module/s9p_decon/parameters/panel_sleep
+
+restore_panel() {
+    if ((wake_pending)); then
+        echo 0 > "$fb/blank" || echo 'Panel wake retry failed' >&2
+    fi
+    echo "$saved_mode" > "$mode"
+}
+
+# The boot framebuffer may register first. Wait for DECON to take it over.
+for ((i = 0; i < 50; i++)); do
+    for fb in "$sys"/class/graphics/fb[0-9]*; do
+        # Both drivers use the name exynosdrmfb. Only DECON also owns the
+        # calibrated backlight. Compare the targets of the sysfs links.
+        [[ $fb/device -ef $panel/device && -w $fb/blank && -w $fix ]] || continue
+        # DISPLAY OFF alone can leave this panel green. Use full sleep for
+        # this cycle only, leaving normal console blanking unchanged.
+        saved_mode=$(<"$mode")
+        [[ $saved_mode == Y || $saved_mode == N ]] || exit 1
+        wake_pending=0
+        trap restore_panel EXIT
+        trap 'exit 1' HUP INT TERM
+        echo 1 > "$fix"
+        echo Y > "$mode"
+        [[ $(<"$mode") == Y ]] || exit 1
+        echo "Cycling ${fb##*/} with full sleep and STAR recovery enabled"
+        wake_pending=1
+        echo 4 > "$fb/blank"
+        sleep 5
+        echo 0 > "$fb/blank"
+        if [[ $(<"$fb/blank") != 0 ]]; then
+            echo 'Framebuffer stayed blank after the wake request' >&2
+            exit 1
+        fi
+        wake_pending=0
+        echo 'Panel wake requested'
+        exit 0
+    done
+    sleep 0.2
+done
+echo 'DECON framebuffer or panel recovery control unavailable' >&2
+exit 1

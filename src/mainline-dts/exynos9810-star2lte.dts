@@ -283,6 +283,7 @@
 				     <0x104020e0>,	/* USI03_USI PCLK port */
 				     <0x142020a8>,	/* USI_CMGP03 IPCLK port */
 				     <0x142020ac>,	/* USI_CMGP03 PCLK port */
+				     <0x14202018>,	/* ADC_CMGP PCLK_S0 */
 		/*
 		 * USB: the PHY's reference clocks, same story
 		 */
@@ -439,6 +440,13 @@
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <200000000>;
+	};
+	adc_vdd: regulator-adc {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_adc";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
 	};
 
 	/* the cluster watchdogs count on the 26 MHz crystal (stock rate_watchdog = OSCCLK) */
@@ -605,6 +613,16 @@
 		compatible = "samsung,exynos9810-fsys0-sysreg", "syscon";
 		reg = <0x11010000 0x1000>;
 	};
+	adc: adc@14230000 {
+		compatible = "samsung,exynos9810-adc";
+		reg = <0x14230000 0x100>;
+		interrupts = <GIC_SPI 8 IRQ_TYPE_LEVEL_HIGH>;
+		/* Same CMGP bus as the PMIC. The clock-gates node opens PCLK_S0. */
+		clocks = <&hsi2c_clk_stub>;
+		clock-names = "adc";
+		vdd-supply = <&adc_vdd>;
+		#io-channel-cells = <1>;
+	};
 
 	/*
 	 * USB 2.0 PHY. TWRP's kernel powers the PHY down on reboot, so unlike
@@ -628,13 +646,21 @@
 		interrupts = <GIC_SPI 244 IRQ_TYPE_LEVEL_HIGH>;
 		phys = <&usbdrd_phy 0>;
 		phy-names = "usb2-phy";
-		dr_mode = "peripheral";
+		dr_mode = "otg";
+		usb-role-switch;
+		role-switch-default-mode = "peripheral";
 		maximum-speed = "high-speed";
 		snps,dis_u2_susphy_quirk;
 		snps,dis_u3_susphy_quirk;
 		snps,dis-u2-freeclk-exists-quirk;
 		snps,quirk-frame-length-adjustment = <0x20>;
 		status = "okay";
+
+		port {
+			dwc3_hs: endpoint {
+				remote-endpoint = <&muic_hs>;
+			};
+		};
 	};
 
 	/*
@@ -720,6 +746,20 @@
 			compatible = "maxim,max77705-battery";
 			reg = <0x36>;
 			maxim,rsns-microohm = <5000>;
+			/* STAR2 pack NTC calibration: millidegrees Celsius, raw ADC.
+			 * Channel 0 is the separate thermistor beside the SoC.
+			 */
+			io-channels = <&adc 4>;
+			io-channel-names = "thermistor";
+			temperature-lookup-table =
+				<(-20000) 3678>, <(-15000) 3578>, <(-10000) 3463>,
+				<(-5000) 3309>, <0 3127>, <5000 2937>, <10000 2723>,
+				<15000 2492>, <20000 2263>, <25000 2042>, <30000 1787>,
+				<35000 1575>, <40000 1384>, <45000 1189>, <50000 1054>,
+				<55000 903>, <60000 764>, <65000 667>, <70000 551>,
+				<75000 483>, <80000 415>, <85000 336>, <90000 275>;
+			maxim,cold-temp = <0>;
+			maxim,over-heat-temp = <450>;
 			monitored-battery = <&battery>;
 			power-supplies = <&max77705_charger>;
 			interrupt-parent = <&max77705>;
@@ -735,6 +775,13 @@
 		muic@25 {
 			compatible = "samsung,s9p-max77705-muic";
 			reg = <0x25>;
+			power-supplies = <&max77705_charger>;
+
+			port {
+				muic_hs: endpoint {
+					remote-endpoint = <&dwc3_hs>;
+				};
+			};
 		};
 	};
 
@@ -805,11 +852,14 @@
 	decon@16030000 {
 		compatible = "samsung,exynos9810-decon";
 		reg = <0x16030000 0x10000>,	/* DECON0 + blender windows */
-		      <0x16070000 0x7000>;	/* DPU_DMA common + IDMA channels
+		      <0x16070000 0x7000>,	/* DPU_DMA common + IDMA channels
 						 * 0..5 at 0x16071000+0x1000*ch */
+		      <0x16021000 0x1000>;	/* G0 display preprocessor */
 		interrupts = <GIC_SPI 182 IRQ_TYPE_LEVEL_HIGH>,	/* frame start */
 			     <GIC_SPI 183 IRQ_TYPE_LEVEL_HIGH>,	/* frame done */
 			     <GIC_SPI 188 IRQ_TYPE_LEVEL_HIGH>;	/* extra */
+		reset-gpios = <&gpa3 4 GPIO_ACTIVE_LOW>;
+		panel-ready-gpios = <&gpg2 2 GPIO_ACTIVE_HIGH>;
 		status = "disabled"; /* DECON-STATUS */
 	};
 

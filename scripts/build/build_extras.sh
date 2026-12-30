@@ -125,8 +125,12 @@ rm -rf "$OUT"; mkdir -p "$OUT"/{kernel,usbc-dp,sound,hid,alsa,madera,leds,blueto
 # =m in the stable kernel, needed by the extras (the image installs no modules)
 cp out/drivers/gpu/drm/display/drm_display_helper.ko out/drivers/media/cec/core/cec.ko \
    out/drivers/leds/led-class-multicolor.ko out/drivers/input/ff-memless.ko \
-   out/crypto/kpp.ko out/crypto/ecc.ko out/crypto/ecdh_generic.ko out/crypto/aes.ko out/crypto/cmac.ko \
+   out/crypto/kpp.ko out/crypto/ecc.ko out/crypto/ecdh_generic.ko out/crypto/cmac.ko \
    "$OUT/kernel/"
+# AES may be built into the stable kernel. Still fail if a required module is missing.
+if ! grep -qx 'CONFIG_CRYPTO_AES=y' out/.config; then
+	cp out/crypto/aes.ko "$OUT/kernel/"
+fi
 cp "$WORK"/usbc-dp-src/*.ko "$OUT/usbc-dp/"
 cp "$WORK"/sound-src/*.ko "$OUT/sound/"
 find "$WORK/hid" -name '*.ko' -exec cp {} "$OUT/hid/" \;

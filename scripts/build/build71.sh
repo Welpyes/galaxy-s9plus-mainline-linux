@@ -92,7 +92,7 @@ done
 # default builds the probe image that reports and then panics on purpose.
 if [ "${INIT:-probe}" = boot ]; then
 	install -m755 "$PROJ/device/mainline-init-boot" "$RAMFS/init"
-	echo "init: hand over to Ubuntu on USERDATA"
+	echo "init: hand over to /sbin/init on USERDATA"
 else
 	install -m755 "$PROJ/device/mainline-init" "$RAMFS/init"
 	echo "init: probe and panic"
@@ -102,10 +102,14 @@ if [ -f "$PROJ/device/mainline-extra-probe" ]; then
 	install -m755 "$PROJ/device/mainline-extra-probe" "$RAMFS/extra-probe"
 	sed -i 's/\r$//' "$RAMFS/extra-probe"
 fi
-mknod -m600 "$RAMFS/dev/console" c 5 1 2>/dev/null
-mknod -m666 "$RAMFS/dev/null" c 1 3 2>/dev/null
-mknod -m600 "$RAMFS/dev/kmsg" c 1 11 2>/dev/null
-mknod -m600 "$RAMFS/dev/mem" c 1 1 2>/dev/null
+# Let gen_init_cpio create the early devices in the archive. Host mknod
+# can fail in a user namespace, leaving /init without a console.
+cat > "$RAMFS.nodes" <<'NODES' || exit 1
+nod /dev/console 0600 0 0 c 5 1
+nod /dev/null 0666 0 0 c 1 3
+nod /dev/kmsg 0600 0 0 c 1 11
+nod /dev/mem 0600 0 0 c 1 1
+NODES
 
 echo "=== config ==="
 export LC_ALL=C ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
@@ -186,7 +190,7 @@ for sym in ANDROID_BINDER_IPC ANDROID_BINDERFS; do
 done
 cfg --set-str ANDROID_BINDER_DEVICES "binder,hwbinder,vndbinder"
 cfg --enable BLK_DEV_INITRD
-cfg --set-str INITRAMFS_SOURCE "$RAMFS"
+cfg --set-str INITRAMFS_SOURCE "$RAMFS $RAMFS.nodes"
 cfg --set-val INITRAMFS_ROOT_UID 0
 cfg --set-val INITRAMFS_ROOT_GID 0
 # display: bootloader framebuffer until the real DECON driver lands
@@ -194,6 +198,9 @@ cfg --enable DRM
 cfg --disable DRM_SIMPLEDRM
 cfg --enable DRM_EXYNOS_BOOTFB
 cfg --enable DRM_FBDEV_EMULATION
+cfg --enable FB_DEVICE
+cfg --enable VT
+cfg --enable VT_CONSOLE
 # Boot logo: this port's own, drawn by fbcon the moment it binds to the panel
 # (scripts/make_logo.py renders it). Replaces Tux, and covers the bootloader's
 # Samsung logo with something of this build's own.
@@ -221,6 +228,7 @@ cfg --enable CPU_FREQ_GOV_SCHEDUTIL
 cfg --enable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
 cfg --enable CPU_FREQ_STAT
 cfg --enable ARM_S9P_CPUFREQ
+cfg --enable S9P_MIF
 # contiguous, write-combined dumb buffers for the DECON scanout driver
 cfg --enable DMA_CMA
 # 1440x2960 XRGB is 17 MB per buffer: fbcon + mutter's triple buffering +
@@ -331,15 +339,30 @@ cfg --enable MFD_SIMPLE_MFD_I2C
 cfg --enable CHARGER_MAX77705
 cfg --enable BATTERY_MAX1720X
 cfg --enable BATTERY_MAX17042
+# The STAR2 pack temperature comes from CMGP ADC channel 4.
+cfg --enable IIO
+cfg --enable EXYNOS_ADC
 cfg --enable POWER_SUPPLY
 cfg --enable REGMAP_I2C
 cfg --enable REGMAP_IRQ
 cfg --enable USB_CONFIGFS
-cfg --enable USB_DWC3_GADGET
+# The console must work before userspace, including with an OTG adapter
+# already connected. Keep the new kernel separate from the old module kit.
+cfg --set-str LOCALVERSION "-star2lte-tty"
+cfg --disable USB_DWC3_GADGET
+for sym in USB USB_DWC3 USB_DWC3_DUAL_ROLE USB_ROLE_SWITCH USB_XHCI_HCD \
+	USB_XHCI_PLATFORM HID_SUPPORT HID HID_GENERIC USB_HID HIDRAW \
+	HID_APPLE HID_CHERRY HID_MICROSOFT LEDS_CLASS_MULTICOLOR \
+	HID_LOGITECH HID_LOGITECH_DJ HID_LOGITECH_HIDPP; do
+	cfg --enable "$sym"
+done
 cfg --enable EXT4_FS
 cfg --enable TMPFS
 cfg --enable DEVTMPFS
 cfg --enable DEVTMPFS_MOUNT
+# Arch's pacman uses Landlock to confine the package downloader.
+cfg --enable SECURITY
+cfg --enable SECURITY_LANDLOCK
 # the only channel back to the host: ramoops the stock 4.9 kernel can parse
 cfg --enable PSTORE
 cfg --enable PSTORE_RAM
@@ -392,6 +415,11 @@ for extra in "$@"; do
 	cfg $extra
 done
 make -s O=out olddefconfig
+for sym in SECURITY_LANDLOCK USB_DWC3_DUAL_ROLE USB_ROLE_SWITCH USB_XHCI_PLATFORM CHARGER_MAX77705 \
+	IIO EXYNOS_ADC REGULATOR_FIXED_VOLTAGE BATTERY_MAX17042 S9P_ACPM S9P_MIF \
+	HID HID_GENERIC USB_HID HID_LOGITECH_DJ VT_CONSOLE FRAMEBUFFER_CONSOLE; do
+	grep -qx "CONFIG_$sym=y" out/.config || { echo "missing built-in $sym"; exit 1; }
+done
 grep -E '^CONFIG_(PSTORE|PSTORE_RAM|PSTORE_CONSOLE|PSTORE_COMPRESS|DEVMEM|MAGIC_SYSRQ|SYSCON_REBOOT_MODE|DRM_SIMPLEDRM|CMDLINE)=' out/.config
 
 echo "=== build ==="

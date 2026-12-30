@@ -22,7 +22,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-STAGE=/tmp/uniloader-build
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/uniloader-build.XXXXXXXX")
+trap 'rm -rf -- "$STAGE"' EXIT
 DEFCONFIG="${1:-star2lte_defconfig}"
 CROSS=aarch64-linux-gnu-
 
@@ -31,8 +32,6 @@ test -d "$LOADER_SRC" || { echo "no uniLoader tree: $LOADER_SRC"; exit 1; }
 test -f "$ROOT/dist/uniloader-in/Image" || { echo "missing dist/uniloader-in/Image"; exit 1; }
 test -f "$ROOT/dist/uniloader-in/dtb" || { echo "missing dist/uniloader-in/dtb"; exit 1; }
 
-rm -rf "$STAGE"
-mkdir -p "$STAGE"
 cp -r "$LOADER_SRC/." "$STAGE/"
 cd "$STAGE"
 

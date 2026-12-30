@@ -1,0 +1,14 @@
+[Unit]
+Description=Cycle the S9+ panel once before the console login
+ConditionFirmware=device-tree-compatible(samsung,star2lte)
+After=systemd-udev-trigger.service
+Before=getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/s9p-green-screen
+RemainAfterExit=yes
+TimeoutStartSec=20s
+
+[Install]
+WantedBy=multi-user.target

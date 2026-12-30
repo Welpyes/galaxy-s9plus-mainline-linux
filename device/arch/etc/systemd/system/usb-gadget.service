@@ -1,0 +1,16 @@
+[Unit]
+Description=Galaxy S9+ USB serial console
+ConditionFirmware=device-tree-compatible(samsung,star2lte)
+# A cold boot with a keyboard has no UDC. The udev rule starts this unit
+# when DWC3 switches back to peripheral mode for the first time.
+ConditionPathExistsGlob=/sys/class/udc/*
+After=systemd-udev-trigger.service sys-kernel-config.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/usb-gadget acm
+ExecStop=/usr/local/sbin/usb-gadget stop
+
+[Install]
+WantedBy=multi-user.target

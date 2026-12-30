@@ -50,5 +50,5 @@ python3 "$ROOT/scripts/build/mkboot.py" \
 cp "$ROOT/dist/uniloader-in/inputs.json" "$ROOT/dist/uniloader/$NAME.inputs.json"
 cp "$ROOT/dist/uniloader/uniLoader.config" "$ROOT/dist/uniloader/$NAME.loader.config"
 cp "$ROOT/dist/uniloader/uniLoader.elf" "$ROOT/dist/uniloader/$NAME.loader.elf"
-sha256sum "$ROOT/dist/uniloader/$NAME" > "$ROOT/dist/uniloader/$NAME.sha256"
+(cd "$ROOT/dist/uniloader" && sha256sum "$NAME" > "$NAME.sha256")
 sync

@@ -1,0 +1,4 @@
+ACTION=="add", SUBSYSTEM=="udc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="usb-gadget.service"
+# Start a login prompt when the ACM gadget is ready. Do not hold up tty1
+# waiting for a USB device if the controller fails to bind.
+SUBSYSTEM=="tty", KERNEL=="ttyGS0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="serial-getty@ttyGS0.service"

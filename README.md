@@ -1,279 +1,470 @@
-# Ubuntu 24.04 LTS for Samsung Galaxy S9+
+# Arch Linux ARM on the Exynos Galaxy S9+
 
-Ubuntu 24.04 LTS arm64 for the Exynos Samsung Galaxy S9+ (`SM-G965F`,
-`star2lte`), running GNOME 46 on Wayland and mainline Linux 7.1.
+For **SM-G965F (`star2lte`)** with an unlocked bootloader and TWRP on
+RECOVERY. The Snapdragon S9+ is incompatible. [Build the images and ZIPs](#build)
+from source on a Linux PC. This repository does not ship installers.
 
-<img width="1920" height="1080" alt="Screenshot from 2026-10-18 01-48-24" src="https://github.com/user-attachments/assets/00224d60-b04a-4e3e-be59-0795a7f5d1c5" />
+The phone boots Linux 7.1 from a uniLoader-wrapped BOOT image. Its initramfs
+mounts USERDATA (`/dev/sda25`) and runs `/sbin/init`. The `-star2lte-tty` kernel
+targets both the original minimal Arch installation and the current image.
+An older boot log may say “Ubuntu” before it hands control to Arch.
 
+Arch starts a login prompt on `tty1` and a separate USB serial login.
+NetworkManager starts automatically with no saved Wi-Fi credentials. There is
+no desktop, on-screen keyboard or SSH server. The image
+keeps the watchdog and CPU/GPU stability settings. Suspend is disabled because
+the phone cannot reliably resume. The kernel includes [USB keyboard](#usb-keyboard)
+support. See [the original port](README.ubuntu.md) for its history,
+credits and Ubuntu-specific instructions.
 
-This is a fork of [SheroAbi/galaxy-s9plus-mainline-linux](https://github.com/SheroAbi/galaxy-s9plus-mainline-linux),
-the port that brought mainline Linux and Ubuntu to this phone. On top of it,
-this fork adds an **external monitor over USB-C**, **USB host** on hubs and
-docks, **HDMI audio**, the **built-in speaker and headphone jack**, Bluetooth,
-the microSD slot, a kernel ready for **Docker and USB Ethernet**, and resets
-that come back on their own: enough to use the phone as a small desktop
-computer or a home server, even one with a broken screen.
+## Flash
 
-> [!NOTE]
-> Only for the **Exynos** Galaxy S9+ (**SM-G965F**). The Snapdragon model
-> (SM-G965U) is a different device and nothing here applies to it.
+### Upgrade an existing Arch installation
 
-## Hardware compatibility
+Back up BOOT and keep the backup accessible in recovery. Use only the
+[BOOT-only ZIP](#runtime-kms-boot-only-update) to update the kernel.
+**Leave USERDATA alone.** Older installations may also need the current
+[`s9p-green-screen`](device/arch/usr/local/sbin/s9p-green-screen) script in
+`/usr/local/sbin/` for full-sleep recovery. Keep its executable permission.
 
-| Component | Status | Summary |
-|---|---:|---|
-| Display | ✅ | Native 1440×2960 at 60 fps |
-| Desktop | ✅ | GNOME 46, Wayland and GDM |
-| GPU | ✅ | Mali-G72 MP18 (Panfrost), up to 572 MHz |
-| Storage | ✅ | Internal UFS 2.1, Ubuntu boots from it |
-| microSD | ✅ | Up to SDXC, UHS-I SDR104, exFAT, hot-plug |
-| Touchscreen | ✅ | S6SY761 multitouch |
-| Wi-Fi | ✅ | BCM4361 (`brcmfmac`) |
-| Bluetooth | ✅ | BCM4361 over UART, in GNOME Settings |
-| USB-C DisplayPort | ✅ | External monitor up to 1080p60, hot-plug |
-| USB host | ✅ | Keyboards, mice and storage on the hub; Ethernet adapters untested |
-| HDMI audio | ✅ | Sound on the external monitor |
-| Speaker | ✅ | Both amplifiers via the ABOX DSP; volume capped |
-| Headphone jack | ✅ | CS47L93 codec; no jack detection yet |
-| Microphones | ✅ | Both internal mics; headset mic not yet |
-| USB device mode | ✅ | Serial console and network to a PC over one cable |
-| Battery telemetry | ✅ | Charge, voltage, current and temperature |
-| Charging | ✅ | MAX77705, up to 3 A; reaches 100 % |
-| Vibration | ✅ | Force-feedback device, used by feedbackd |
-| Notification LED | ✅ | Orange while charging, green when full |
-| Buttons | ✅ | Power and volume keys; short press locks, long press power menu |
-| CPU scaling | ✅ | Both clusters follow the load; thermal and battery caps |
-| Power management | 🟡 | Memory DVFS, unused blocks off; no deep CPU idle or suspend yet |
-| Cameras | 🟡 | Front sensor answers on I2C; no image yet |
-| Mobile network | 🟡 | LTE mobile data out of the box; calls and SMS not yet |
-| Fingerprint reader | ❓ | Not tested |
-| Motion sensors | ❓ | Not tested |
+Leave the PC cable in until `tty1` starts on this first boot. Check the
+[battery sensor](#power-build-checks) over USB serial before trying the OTG
+adapter. The kernel masks the earlier
+`s9p-usb-keyboard.service` on every boot. No module installation is needed.
+The builds share `uname -r`. Check the BOOT readback hash to distinguish them.
+To roll back, flash your saved **wrapped** BOOT image from TWRP the same way.
+If the old USB module bundle is installed, its service can run again on rollback.
 
-✅ working on the physical phone · 🟡 experimental or partially validated ·
-❌ unavailable · ❓ not tested
+### Runtime KMS BOOT-only update
 
-All of the hardware above works out of the box: the image installs it on the
-first boot. Much of it is built as kernel modules ([extras](extras/README.md)).
-The image also comes with [Galaxy Companion](https://github.com/agcarbajo/galaxy-companion),
-the settings app for the LED, vibration, charge limit and Bixby key. How every
-driver works, and what does not yet, is documented in [docs/](docs/).
+`boot-s9plus-kms-boot-only.zip` defaults to **720 × 1480**.
+Early boot stays at 1440 × 2960 until DECON takes over. The internal DSI
+connector then advertises three 60 Hz modes through DRM/KMS:
 
-## Installation
+| Mode | Packed stride | Selection |
+|---|---|---|
+| 720 × 1480 | 2880 bytes | Preferred; TTY at boot |
+| 1080 × 2220 | 4320 bytes | Available at runtime |
+| 1440 × 2960 | 5760 bytes | Native, available at runtime |
 
-Everything is built from this repository and public sources: no image is
-downloaded from anywhere.
+In GNOME, open **Displays** in **Settings**, select the built-in display, choose a
+resolution and apply it. A compositor can save its own preference. Switching
+uses the running kernel and may briefly show black. The BOOT-only update
+keeps the existing TTY-only system and installs no desktop or packages.
 
-> [!WARNING]
-> **Everything Android keeps in `USERDATA` is erased**: its apps, its settings
-> and its files. `RECOVERY` keeps TWRP as the way back. Back up anything you
-> want to keep first. On another note, the project seems really stable so far,
-> but as always: I'm not responsible for bricked devices, missing recovery
-> partitions, nuclear wars or you getting fired because you forgot to boot
-> back into Android for the alarm.
+Kernel `#19` passed all six transitions on a STAR2 phone and restored the
+original 720p console. Full-sleep recovery also passed. Build numbers vary
+locally. Desktop settings still need testing. A hang or black screen may
+require manual rollback. See the
+[driver notes](docs/04-drivers.md#star2-runtime-display-modes) for details.
 
-### Before you start
-
-1. **An unlocked bootloader.**
-2. **TWRP 3.3.1-0** (`star2lte`) flashed to `RECOVERY`, and its image file at
-   hand: the kernel image is built on top of it.
-3. A **Linux** build host: Ubuntu 24.04 on a PC or in a VM (WSL2 works too,
-   but neither Windows nor WSL is required), with `adb`.
-
-### Build
+Back up BOOT. Verify the new ZIP on the PC:
 
 ```bash
-git clone https://github.com/agcarbajo/galaxy-s9plus-mainline-linux.git
-cd galaxy-s9plus-mainline-linux
+(cd dist/twrp && sha256sum -c boot-s9plus-kms-boot-only.zip.sha256)
+```
 
-# 1. one-time setup: build directory, cross toolchain + static busybox, kernel tree
+Select the verified ZIP in TWRP's **Install** screen. After `INSTALL VERIFIED`,
+reboot **System** yourself. **Do not write, format or wipe USERDATA.**
+Never flash `dist/m71-*/boot.img`.
+
+After boot, collect these checks over USB serial:
+
+```bash
+uname -a
+cat /sys/module/s9p_decon/parameters/resolution
+cat /sys/class/drm/card*-DSI-*/modes
+for fb in /sys/class/graphics/fb*; do
+    printf '%s\n' "$fb"
+    cat "$fb"/name "$fb"/virtual_size "$fb"/stride
+done
+dmesg | grep -Ei 's9p-decon|DECON scanout|DSU|restor|panel|green-screen|shadow'
+systemctl show -p Result -p ExecMainStatus s9p-green-screen.service
+```
+
+Expect all three modes and a 720 × 1480 console with a 2880-byte stride.
+The read-only `resolution` parameter records the boot request. The modes file
+lists available resolutions; the fbdev dimensions describe the console buffer.
+Use the active DRM CRTC or compositor settings to check a runtime switch.
+Unsupported panels or unexpected boot geometry retain only native 1440p. Confirm normal
+colors and complete text across the screen after the five-second recovery
+cycle. Once the console is stable, repeat recovery with
+`systemctl restart s9p-green-screen.service`, then test an OTG keyboard, the multifunction dock,
+return to USB serial, and Wi-Fi. Record any resets or display corruption.
+Battery, performance and temperature effects remain unmeasured. To roll back,
+restore your BOOT backup in TWRP and leave USERDATA unchanged.
+
+#### Optional live TTY test
+
+Build the small [KMS test](scripts/ci/test-kms.c) on the PC with the ARM64
+cross-compiler and Linux UAPI headers. It only links against libc. If the
+cross-toolchain lacks `drm/drm.h`, run `sudo make -C /mnt/build/src/mainline
+O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- headers` and add
+`-I/mnt/build/src/mainline/out/usr/include` to the compiler command.
+
+```bash
+mkdir -p dist
+aarch64-linux-gnu-gcc -Os -Wall -Wextra -Werror -s scripts/ci/test-kms.c -o dist/test-kms
+```
+
+With the 720p TTY awake and no compositor running, connect one S9+ by USB.
+Close other serial terminals. Run the following on the PC and log in as
+root at the phone's serial prompt:
+
+```bash
+python3 scripts/ci/test-kms.py --cycle
+```
+
+The runner checks the board and console, transfers `dist/test-kms` into a
+temporary directory under `/run`, verifies its checksum and runs the test.
+For diagnostics alone, use `--report` instead. Both save a local log under
+`build-logs/` after login. Review logs for device identifiers before sharing.
+
+Alternatively, copy the binary to `/run/test-kms` yourself and run these
+commands as root on the phone over USB serial:
+
+```bash
+port=(/sys/class/drm/card*-DSI-1)
+card=${port[0]##*/}
+chmod 700 /run/test-kms
+/run/test-kms --cycle "/dev/dri/${card%-DSI-1}"
+```
+
+The test checks the preferred mode and runs three atomic `TEST_ONLY` commits.
+It then displays a blue 1080p grid, a green native grid and the 720p console,
+followed by green, blue and the console. Each step lasts two seconds. Check
+for intact borders, steady colours and legible text when the console returns.
+The test checks flip events and CRTC readback and attempts to restore the
+original console buffer on failure. Keep the kernel log from the same boot.
+
+### Fresh installation only
+
+**Writing USERDATA erases the installed system and personal files, including
+internal storage.** Back up BOOT and USERDATA off the phone first. Use the
+[full TWRP ZIP](#standalone-twrp-zip-installers) or the following raw ADB
+procedure. Choose one method.
+
+1. From this checkout, verify both files. Stop on any error.
+
+   ```bash
+   (cd dist/image-net && sha256sum -c SHA256SUMS)
+   (cd dist/uniloader && sha256sum -c boot-s9plus-kms.img.sha256)
+   ```
+
+2. Boot TWRP (Volume Up + Bixby + Power). Connect USB, uncheck **Data** in
+   **Mount**, and check `adb devices -l`. Use only the intended `star2lte` in
+   recovery. Set `S9PLUS_SERIAL` to its serial if needed.
+
+3. Write the raw ext4 image:
+
+   ```bash
+   python3 scripts/flash/flash_s9plus_rootfs_adb.py dist/image-net/s9plus-arch-rootfs.img
+   ```
+
+   Wait for `USERDATA_READBACK_VERIFIED` and check the final filesystem report.
+   Stay in recovery on errors. The same command resumes interrupted transfers.
+
+4. Flash the matching wrapped BOOT. The script verifies the readback and
+   **automatically reboots**. Never flash `dist/m71-*/boot.img`.
+
+   ```bash
+   python3 scripts/flash/flash_s9plus_boot_adb.py dist/uniloader/boot-s9plus-kms.img
+   ```
+
+   Do not install the TWRP app or format Data after writing the image.
+
+### Standalone TWRP ZIP installers
+
+The [build steps](#build) produce two ZIPs under `dist/twrp/`:
+
+- `boot-s9plus-kms-boot-only.zip`: preserves USERDATA.
+- `boot-s9plus-kms-full-ERASES-USERDATA.zip`: **erases Arch, installed packages,
+  settings, personal files and internal storage**.
+
+Both have `.sha256` sidecars. Check the selected ZIP before copying it:
+
+```bash
+(cd dist/twrp && sha256sum -c boot-s9plus-kms-*.zip.sha256)
+```
+
+Back up the phone off-device first. Use **Install** in TWRP on
+`star2lte`. For a full install, place the ZIP on microSD (`/external_sd/`) or
+USB storage (`/usb_otg/`), or use **Advanced → ADB Sideload**. The full installer
+rejects ZIPs on internal storage. Do not decrypt Data; uncheck **Data** under
+**Mount** if TWRP cannot unmount it. Do not queue other ZIPs that need internal
+storage after a full install.
+
+The installer checks the device, partition mappings, sizes and all payload
+checksums before any image writes. It uses at most one 64 MiB image chunk as
+scratch space in recovery, verifies every partition readback, and writes BOOT
+last. RECOVERY is never written. Keep power stable: an interrupted write is
+not automatically rolled back. On error, stay in recovery and correct the
+problem before rebooting. After `INSTALL VERIFIED`, reboot **System** yourself.
+Do not format Data afterward or install the TWRP app.
+
+The ZIPs are unsigned; the checksum sidecars detect corruption, not an
+untrusted publisher. A recovery enforcing ZIP signatures needs an independently
+trusted signing setup. Automated tests cover archive creation and simulated
+partition writes, including TWRP's shell under emulation. The BOOT-only path
+has worked on the phone. The full KMS ZIP has only been tested in simulation.
+The installer handles high-numbered UI descriptors and missing shell temporary
+directories seen with TWRP 3.7.1.
+
+## First boot
+
+The root filesystem expands to fill USERDATA. `s9p-green-screen.service` waits
+up to ten seconds for the framebuffer owned by the panel's DECON device. It
+enables STAR recovery and full panel sleep for five seconds, then wakes
+the panel before `tty1` starts. It restores the previous `panel_sleep`
+setting on exit. A missing panel control fails the service but does not
+prevent login. Older installations need the updated `s9p-green-screen`
+script for this behavior with the TTY kernel.
+
+Use a USB data cable and a serial terminal at **115200 8N1**. Look for the
+Galaxy under `/dev/serial/by-id/` or `/dev/ttyACM*` on Linux. For example,
+`picocom -b 115200 /dev/ttyACM0` opens the USB console. Replace the port as needed.
+
+Press Enter to see the prompt. Fresh images use **`root` / `changeme`** unless
+`IMAGE_PASSWORD` was set at build time. Change this public password with
+`passwd` before connecting to a network. The archive's `alarm` account is locked.
+A BOOT-only upgrade keeps your existing password and packages.
+
+```bash
+cat /etc/os-release
+systemctl status s9p-green-screen.service
+journalctl -b -u s9p-green-screen.service
+dmesg | grep -i 'green-screen'
+```
+
+Confirm normal colors visually. To repeat the cycle from USB serial, use
+`systemctl restart s9p-green-screen.service`. Check for `full sleep` in
+the service journal. A successful kernel recovery message alone does not
+confirm the color change. A crash or watchdog reset can
+return to TWRP; the Arch image leaves the kernel's recovery fallback armed.
+
+To roll back, restore your matched BOOT and USERDATA backups from TWRP.
+Alternatively, use the saved Ubuntu build's own flash instructions to write
+its `dist/image/s9plus-rootfs.img` and wrapped BOOT. That returns you to the
+original Ubuntu image and its original login credentials.
+
+## Power build checks
+
+Keep the first charge supervised. After at least a minute at the login prompt,
+run these commands on the phone:
+
+```bash
+uname -a
+cat /sys/bus/platform/devices/14230000.adc/iio:device*/in_voltage4_raw
+cat /sys/class/power_supply/max170xx_battery/{temp,status,health}
+cat /sys/class/power_supply/max77705-charger/{online,status,charge_behaviour}
+cat /sys/module/s9p_mif/parameters/{cur_khz,why,faulted}
+dmesg | grep -Ei 'thermistor|conversion timed out|charge protection|s9p-mif'
+```
+
+Battery `temp` uses tenths of a degree Celsius. ADC codes 2042, 1575 and 1189
+correspond to 25, 35 and 45 °C. Compare several samples during normal use.
+The CPU die temperatures use whole degrees and can be considerably higher.
+If the pack feels unusually hot, the temperature looks implausible or the
+driver reports a protection failure, unplug the charger and stop testing.
+Do not force charging or deliberately heat the battery.
+
+At idle, look for memory at `421000` kHz with `gpu 0` and `faulted` set to
+`N`. A short task can raise the clock. `cur_khz` is the last rate the
+firmware acknowledged. To compare against the boot clock, write `N` to
+`/sys/module/s9p_mif/parameters/enable`, then `Y` to restore scaling.
+Compare battery-only runs with the same brightness, Wi-Fi and workload.
+Disconnect all cables and docks while sampling. USB input makes the gauge
+report only the net current into or out of the battery.
+
+Check `nmtui`, panel colors, keyboard input through the unpowered dock and
+USB serial after reconnecting the PC. Leave the dock's charging input empty.
+See [driver details](docs/04-drivers.md#arch-battery-temperature-and-memory-clock).
+
+## Networking from the console
+
+Run `nmtui` and choose **Activate a connection**, or use:
+
+```bash
+nmcli device status
+nmcli device wifi list
+nmcli --ask device wifi connect 'Your SSID'
+ip route
+getent hosts archlinuxarm.org
+```
+
+The prompt keeps the passphrase out of shell history. NetworkManager saves
+the profile and handles DHCP and DNS. Wi-Fi power saving is disabled. The
+kernel embeds the BCM4361 driver, board firmware and regulatory data. USB
+Ethernet adapters can use the built-in drivers through OTG. The PC cable
+provides a serial login only. If no Wi-Fi device appears, check:
+
+```bash
+rfkill list
+iw dev
+journalctl -b -u NetworkManager -u wpa_supplicant --no-pager
+journalctl -kb --no-pager | grep -Ei 'brcm|pcie|firmware|cfg80211'
+```
+
+On first boot `s9p-pacman-keyring.service` creates a local key and loads the
+Arch Linux ARM keyring. Before the first `pacman -Syu`, check that this step
+finished with `systemctl status s9p-pacman-keyring` and check the clock with
+`timedatectl`. The keyring service skips subsequent boots.
+
+## USB keyboard
+
+Connect a USB keyboard using a USB-C OTG adapter. Press Caps Lock, then type at
+`tty1`. A direct PC cable selects the USB serial console. The MAX77705 driver
+polls the Type-C power role and sets the DWC3 role through the device tree's
+USB role switch. The PHY applies host or device settings when DWC3 switches.
+The kernel includes generic HID and Apple, Cherry, Microsoft and Logitech
+support. Leave the old module installer and the Ubuntu DisplayPort extras off.
+
+For a cold boot with an adapter attached, the current image starts the serial
+gadget when its controller reappears. On older Arch images, start the phone
+with the PC cable or an empty port if you need serial access later. If you
+booted with the keyboard attached and serial stays unavailable, reconnect
+the PC and run `systemctl restart usb-gadget.service` from `tty1`.
+
+To diagnose a failed keyboard or panel wake, reconnect the PC **without
+rebooting**, log in over USB serial, and run:
+
+```bash
+uname -r
+journalctl -b -u s9p-green-screen -u getty@tty1 --no-pager
+journalctl -k -b --no-pager | grep -Ei 'CC_STATUS0|VBUS|USB role|USB PHY|xhci|usb [0-9]|hid|keyboard|panel|green-screen|shadow'
+```
+
+Look for `VBUS on`, `requested USB role host`, xHCI, `USB PHY host`, then
+USB enumeration and a HID keyboard. If the log shows `OTG source not confirmed`,
+remove the adapter, wait a second, and reconnect it with the keyboard attached.
+Returning to the PC cable should show
+`VBUS off` and `USB PHY device`. Never force host power into a PC port.
+
+## Build
+
+### Prepare a Linux PC
+
+Use a fresh Ubuntu 24.04 x86-64 VM with Git, sudo and a working Internet
+connection. The setup scripts install build tools, configure the arm64 APT
+architecture and use `/mnt/build` for the external Linux 7.1 source tree.
+Run these commands in Bash. Stop if a command fails. No phone is needed.
+
+```bash
+git clone https://github.com/Welpyes/galaxy-s9plus-mainline-linux.git
+cd galaxy-s9plus-mainline-linux
+mkdir -p dist build-logs .build
 sudo scripts/build/setup_build.sh
 sudo scripts/build/toolchain.sh
 sudo scripts/build/fetch_mainline.sh
+sudo apt-get install libarchive-tools gpg gpgv openssl qemu-system-arm libc6-dev-arm64-cross
+```
 
-# 2. the kernel, wrapped in uniLoader (the official TWRP image is the template)
+See [kernel setup](docs/02-building.md#one-time-setup) for other build
+locations. Download the official [star2lte TWRP 3.3.1-0 template](https://dl.twrp.me/star2lte/twrp-3.3.1-0-star2lte.img.html)
+to `.build/twrp.img` and verify it before wrapping. This file supplies the
+BOOT header layout and device tree table. The build never writes RECOVERY.
+
+### Build and wrap BOOT
+
+```bash
+echo '5b5d2290940203316024a94581107ffad17670bb2f596fd27ef483d3d2685994  .build/twrp.img' | sha256sum -c -
 sudo scripts/build/build_stable.sh
-sudo TWRP_IMG=/path/to/twrp-3.3.1-0-star2lte.img \
-    scripts/build/pack_uniloader.sh dist/m71-<stamp> boot-s9plus.img
-
-# 3. the modules and programs of the hardware features (display, audio,
-#    Bluetooth, microSD, modem...), which the image carries
-sudo scripts/build/build_extras.sh
-
-# 4. the Ubuntu root filesystem (asks for your password)
-sudo image/build-image.sh
+# On a fresh checkout there is exactly one build. Confirm it matches BUILD71_OK.
+out=$(ls -d dist/m71-* | tail -1)
+TWRP_IMG="$PWD/.build/twrp.img" scripts/build/pack_uniloader.sh "$out" boot-s9plus-kms.img
+(cd dist/uniloader && sha256sum -c boot-s9plus-kms.img.sha256)
 ```
 
-- The kernel tree lives in `BUILD` (default `/mnt/build`; `BUILD=/some/dir`
-  moves it). See [docs/02-building.md](docs/02-building.md).
-- Flash the **uniLoader** image from `dist/uniloader/`. The raw
-  `dist/m71-<stamp>/boot.img` does not boot on its own.
+Omit `PANEL_RESOLUTION` for the 720p preference. `720` and `1080` choose the
+initial and preferred mode while retaining all three resolutions. `1440`
+explicitly requests the native-only bootloader handover for recovery. Other
+values are rejected. The wrapper refuses to overwrite existing named BOOT images.
+For a kernel update only, skip to [Pack the ZIPs](#pack-the-zips).
 
-### Flash
+### Build Arch USERDATA
 
-Boot the phone into TWRP (Power + Volume-Up + Bixby) and connect it by USB:
+The Arch image builds independently. On Linux, use Bash, coreutils, util-linux,
+systemd, `bsdtar`, curl, GnuPG (`gpg` and `gpgv`), OpenSSL, e2fsprogs and, on
+non-ARM64 hosts, `qemu-aarch64-static`. Rootless builds use subordinate UID/GID
+mappings and a private `binfmt_misc` mount (Linux 6.7 or newer). Root builds on
+a dedicated cross-builder need an enabled ARM64 `binfmt_misc` handler with
+the `F` flag so package hooks work inside the chroot.
+
+On the Ubuntu VM, check the handler and build the image. Set `IMAGE_PASSWORD`
+to a private root password of at least eight characters. Keep it exported
+until the optional VM test finishes. The default is `changeme`.
 
 ```bash
-# the root filesystem: resumable, every chunk checked, then read back whole
-python3 scripts/flash/flash_s9plus_rootfs_adb.py dist/image/s9plus-rootfs.img
-# the kernel: reboots only after BOOT reads back correctly
-python3 scripts/flash/flash_s9plus_boot_adb.py dist/uniloader/boot-s9plus.img
+sudo systemctl restart systemd-binfmt.service
+grep '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
+export WORK="$PWD/.build/net" OUT="$PWD/dist/image-net"
+read -rsp 'Image root password: ' IMAGE_PASSWORD; echo
+export IMAGE_PASSWORD
+sudo --preserve-env=IMAGE_PASSWORD WORK="$WORK" OUT="$OUT" image/build-image.sh
+(cd "$OUT" && sha256sum -c SHA256SUMS)
+e2fsck -fn "$OUT/s9plus-arch-rootfs.img"
 ```
 
-### First boot
+For a rootless build with the prerequisites above, run `image/build-image.sh`
+as your user in a fresh workspace. Skip the system-wide binfmt setup. No
+Ubuntu extras or out-of-tree modules are required for the Arch console.
 
-The root filesystem grows to the whole partition, the phone makes its own SSH
-keys, installs the hardware features, restarts once by itself, and GNOME
-logs your user in. Mobile data comes up on its own when there is a SIM. Over
-the USB cable the phone is
-`172.16.42.2`: give the PC's new USB network adapter `172.16.42.1/24` and run
-`ssh <user>@172.16.42.2`. Wi-Fi is set up from the GNOME menu. Details:
-[docs/03-installing.md](docs/03-installing.md).
+The builder caches the [generic AArch64 archive](https://archlinuxarm.org/platforms/armv8/generic)
+in `$WORK/downloads`, checks the detached signature against the published
+[Arch Linux ARM build key](https://archlinuxarm.org/about/package-signing),
+and uses the target's pacman to remove the generic kernel, firmware bundle
+and extra applications. It performs a full upgrade with signed packages cached
+in `$WORK/packages`. The image keeps `base`, `archlinuxarm-keyring` and `nano`,
+plus `networkmanager` (including `nmcli` and `nmtui`), `wpa_supplicant`, `iw`,
+`usbutils`, `bash-completion`, `less`, `htop`, `tmux` and dependencies.
+Set `ARCH_ARM_MIRROR` to another HTTPS mirror if needed. To refresh the base
+archive, remove both the archive and its `.sig` before rebuilding.
 
-### Extras
+### Pack the ZIPs
 
-The hardware features ([`extras/defaults`](extras/defaults)) come installed.
-The optional ones, and removing any feature, from the image's copy on the
-phone:
+Run the packer once with Python 3.11 or newer. Give it the wrapped BOOT
+and its matching `.sha256` sidecar in `dist/uniloader/`. **Never flash
+`dist/m71-*/boot.img`.** For a BOOT-only ZIP, omit the `--userdata` argument
+and its path. With both images, this command produces both installers:
 
 ```bash
-cd /usr/local/share/s9p-port
-sudo extras/install.sh                    # list them
-sudo extras/install.sh flight-recorder    # an optional one
-sudo extras/install.sh audio --remove     # take a feature out again
+python3 scripts/build/pack_twrp.py dist/uniloader/boot-s9plus-kms.img \
+    --userdata dist/image-net/s9plus-arch-rootfs.img
+(cd dist/twrp && sha256sum -c boot-s9plus-kms-*.zip.sha256)
 ```
 
-| Extra | What it does |
-|---|---|
-| [usb-c-display](extras/usb-c-display/) | External monitor, USB host on the adapter's hub, HDMI audio. Broken screen? `sudo systemctl enable s9p-panel-off` |
-| [audio](extras/audio/) | Speaker and headphone jack; DSP firmware copied from the phone's `VENDOR` |
-| [bluetooth](extras/bluetooth/) | Bluetooth; patchram from `VENDOR`, address from `EFS`. Needs usb-c-display |
-| [microsd](extras/microsd/) | The microSD slot, UHS-I and exFAT |
-| [low-power](extras/low-power/) | Memory clock follows the load; unused power domains off |
-| [notification-led](extras/notification-led/) | The RGB LED, following the battery; any LED trigger |
-| [vibration](extras/vibration/) | The vibration motor, with feedbackd |
-| [power-button](extras/power-button/) | Short press locks and blanks, long press opens the power menu |
-| [power-profiles](extras/power-profiles/) | Three CPU/GPU/Wi-Fi profiles, following GNOME's power mode |
-| [uinput](extras/uinput/) | `/dev/uinput` for virtual input devices (Galaxy Companion's button actions) |
-| [flashlight](extras/flashlight/) | The rear flash LED as a torch |
-| [flight-recorder](extras/flight-recorder/) | Kernel log and a state line per minute, fsync'ed, for hunting hangs |
-| [usb-apt-proxy](extras/usb-apt-proxy/) | apt through a proxy on the PC the phone is cabled to |
-| [debug-tools](extras/debug-tools/) | Register, PMIC and clock tools; `s9p-cpu-validate` for CPU load tests |
+The packer never overwrites existing ZIPs. Use `--output-dir` to choose a
+new directory for another run. See [installer precautions](#standalone-twrp-zip-installers)
+before flashing. The full ZIP contains your root filesystem and password hash.
 
-Liked the project? you might want to buy me a coffee, I'll be very grateful!
+### Test the build
 
-<a href='https://ko-fi.com/V7W426ZJIP' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi5.png?v=6' border='0' alt='Buy Me a Coffee at ko-fi.com' /></a>
+Run the host checks from the same shell. `test-power.py` needs the patched
+kernel source and the `out` directory selected in the BOOT step.
 
-## Known issues
-
-- A crash in the first two minutes after boot lands in TWRP on purpose (a bad
-  kernel must not loop); `adb reboot` brings Ubuntu back. Later crashes and
-  watchdog resets restart Ubuntu on their own.
-- No deep CPU idle on every core and no suspend, so the battery drains faster
-  than on Android.
-- Sustained CPU load is limited by heat: the clusters step down from 76-80 C.
-- The USB-C display draws its power from the phone: with the battery nearly
-  empty (around 5 %) the adapter no longer negotiates power and the monitor and
-  hub stay dark. Charge the phone, or use an adapter with a USB-C PD input.
-- The speaker runs without Samsung's DSM protection, so its volume is capped.
-- No headphone jack detection and no headset microphone yet.
-- The audio DSP boots once per phone boot; reloading its module needs a reboot.
-
-More in [docs/06-known-issues.md](docs/06-known-issues.md).
-
-## Troubleshooting
-
-| Problem | Fix |
-|---|---|
-| `qemu-aarch64-static: Could not open '/lib/ld-linux-aarch64.so.1'` | The busybox in `$BUILD/out` is dynamically linked. Get the static one: `python3 scripts/build/fetch_busybox.py $BUILD/out/busybox-arm64` |
-| `no build directory: /mnt/build` | Run `sudo scripts/build/setup_build.sh` first, or point `BUILD` at an existing directory. |
-| Odin/Heimdall start a session, then every write fails | `KG STATE: Prenormal` (Knox Guard). Boot Android online with a correct clock until it clears. See [docs/03-installing.md](docs/03-installing.md). |
-| Phone "hangs at the logo" or falls back to recovery | S-Boot rejected the image. Use the uniLoader image, never the raw `boot.img`. |
-| Black screen, no USB | Wrong device tree or a kernel panic. Reach TWRP with Power + Volume-Up + Bixby and flash a known-good image back. |
-| Phone sits in TWRP after a crash | It crashed during boot. `adb reboot`; `s9p-boot-ok status` tells where the next reset goes. |
-| Wi-Fi drops after a failed rekey | `s9p-wifi-guard` reconnects after a minute; on weak 5 GHz pin the connection to 2.4 GHz. |
-| External monitor stays black | `sudo s9p-dp status`: no alt mode usually means a low battery or an adapter that needs a replug. See [docs/08-usb-c-display.md](docs/08-usb-c-display.md). |
-| No sound | `sudo cat /sys/kernel/debug/s9p-abox/log` should show `BOOT_DONE`; pick the output in Settings → Sound. See [docs/09-audio.md](docs/09-audio.md). |
-
-## Documentation
-
-| Document | Contents |
-|---|---|
-| [Hardware](docs/01-hardware.md) | The SoC, what sits on which bus, and the addresses that matter |
-| [Building](docs/02-building.md) | Build host, toolchain, every build switch, the image |
-| [Installing](docs/03-installing.md) | Partitions, TWRP, flashing, first boot |
-| [Drivers](docs/04-drivers.md) | Each driver, why it exists, how it works |
-| [Performance](docs/05-performance.md) | The display path, the GPU, thermals, and how each was measured |
-| [Known issues](docs/06-known-issues.md) | What does not work, and what was tried |
-| [Validation](docs/07-validation.md) | The CPU/GPU validation runs and their limits |
-| [USB-C display](docs/08-usb-c-display.md) | DisplayPort alt mode, link training, DECON2, USB host and HDMI audio |
-| [Audio](docs/09-audio.md) | The ABOX DSP and its firmware, the codec, the amplifiers, PipeWire |
-| [Notification LED](docs/10-notification-led.md) | The MAX77705 RGB LED and its triggers |
-| [Bluetooth](docs/11-bluetooth.md) | The BCM4361 UART, patchram and address |
-| [Vibration](docs/12-vibration.md) | PWM timer and the MAX77705 haptic driver |
-| [Cameras](docs/13-cameras.md) | Work in progress: sensors, CSIS and the plan |
-| [microSD](docs/14-microsd.md) | The DWMMC2 slot, its rails and UHS-I |
-| [Modem](docs/15-modem.md) | Booting the Shannon CP with Samsung's cbd |
-
-## Repository layout
-
-```text
-src/                 the drivers this port adds to the mainline tree
-  ufs/               UFS 2.1 host controller + Samsung's PHY calibration
-  gpu/drm/s9p/       DECON scanout driver (KMS)
-  soc/               ACPM mailbox, G3D clock and power domain, clock gates, MUIC, charger
-  cpufreq/  pci/  usb/   CPU clusters, PCIe root complex for Wi-Fi, USB 2.0 PHY
-  cpupm/             CPU idle (C2) driver, work in progress
-  power/             memory DVFS and unused power domains (modules)
-  usbc-dp/           USB-C alt mode, DisplayPort, USB host and HDMI audio (modules)
-  sound/             ABOX DSP, codec and amplifier drivers (modules)
-  bluetooth/ sdcard/ leds/ haptic/ camera/   board glue for those blocks (modules)
-  mainline-dts/      the board device tree
-bootloader/uniLoader/  the shim that starts a mainline kernel on this S-Boot
-image/               build the Ubuntu root filesystem
-device/              initramfs init scripts, and the hardware layer of the image (base/)
-extras/              hardware features (installed on first boot) and optional ones
-scripts/build/       kernel, boot image, DTBH table, busybox, extra modules
-scripts/flash/       write boot and rootfs to the phone from TWRP
-firmware/            BCM4361 firmware and the wireless regulatory database
-docs/                everything above in detail
-dist/                generated build output; not versioned
+```bash
+python3 scripts/ci/test-fhd.py
+BUILD=/mnt/build python3 scripts/ci/test-power.py "$out/exynos9810-star2lte.dtb"
+bash scripts/ci/test-green-screen.sh
+python3 scripts/ci/test-keyboard-transfer.py
+python3 scripts/ci/test-twrp-zip.py
 ```
 
-## Firmware and licensing
+The display simulation exercises the driver's mode switches and rollback.
+See [Optional live TTY test](#optional-live-tty-test) for physical validation.
+For the Arch VM test, use the same `WORK` and `IMAGE_PASSWORD` as the build.
+The VM needs a writable working directory. After a root build, give your
+user ownership of the top-level work directory only:
 
-Keep in mind the work this fork adds (USB-C display, audio, Bluetooth,
-microSD, power and the rest) has been made with the help of agentic AIs
-(Claude Code), so some things might not be done in the
-best possible way.
+```bash
+sudo chown "$USER" "$WORK"
+python3 scripts/ci/arch-boot-test.py "$OUT/s9plus-arch-rootfs.img"
+unset IMAGE_PASSWORD
+```
 
-Proprietary Samsung firmware is not stored in Git. The audio extra copies the
-ABOX DSP firmware from the phone's own Android `VENDOR` partition at install
-time; the Wi-Fi firmware and regulatory database in `firmware/` are listed in
-[THIRD-PARTY.md](THIRD-PARTY.md).
-
-GPL-2.0-only, the same as the kernel these drivers are built into. See
-[LICENSE](LICENSE), and [THIRD-PARTY.md](THIRD-PARTY.md) for the vendored and
-redistributed components. `bootloader/uniLoader/` is a third-party project and
-carries its own licence.
-
-This is a hobby project, not affiliated with Samsung, and comes without any
-warranty. Flashing a phone can go wrong; you do it at your own risk.
-
-## Credits
-
-- **[SheroAbi](https://github.com/SheroAbi)** for
-  [galaxy-s9plus-mainline-linux](https://github.com/SheroAbi/galaxy-s9plus-mainline-linux),
-  the port this fork is built on: the UFS, display, GPU clock, CPU frequency,
-  PCIe Wi-Fi, USB and charger drivers, the uniLoader boot chain, the Ubuntu
-  image, the build and flash tooling and its documentation. Same idea on other
-  phones: [Xiaomi Mi 9T](https://github.com/SheroAbi/mi9t-mainline-linux) ·
-  [Xiaomi Redmi 8](https://github.com/SheroAbi/redmi8-mainline-linux).
-- [uniLoader](https://github.com/ivoszbg/uniLoader) and the mainline Exynos 9810
-  community, whose SoC and Galaxy S9 board support the port builds on.
-  `mkdtbh.py` follows [dtbtool-exynos](https://github.com/dsankouski/dtbtool-exynos).
-- Samsung's GPL kernel sources for the SM-G965F (as published by
-  [LineageOS](https://github.com/LineageOS/android_kernel_samsung_exynos9810)):
-  the register-level reference for the Type-C, DisplayPort, ABOX, codec and
-  amplifier work.
-- The upstream Linux drivers this fork relies on: Cirrus Logic madera/CS47L92,
-  ARM PL330 DMA, Synopsys DWC3 and the DRM/ALSA/HID frameworks.
+The VM test needs Python 3 and `qemu-system-aarch64`. It boots an enlarged,
+disposable copy with the generic Arch kernel and checks login, filesystem
+growth, systemd, NetworkManager, DHCP, simulated Wi-Fi and typing on `tty1`
+with an emulated USB keyboard. QEMU cannot validate the phone's bootloader,
+BCM4361 radio, Type-C controller, USB gadget or panel. See
+[third-party components](THIRD-PARTY.md) before redistribution.

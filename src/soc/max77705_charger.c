@@ -20,12 +20,19 @@
 #include <linux/mfd/max77705-private.h>
 #include <linux/power/max77705_charger.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 
 static const char *max77705_charger_model		= "max77705";
 static const char *max77705_charger_manufacturer	= "Maxim Integrated";
+
+struct s9p_charger {
+	struct max77705_charger_data chg;
+	struct delayed_work thermal_work;
+	bool blocked;
+};
 
 static const struct regmap_config max77705_chg_regmap_config = {
 	.reg_base = MAX77705_CHG_REG_BASE,
@@ -64,6 +71,9 @@ static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
 		if (err < 0)
 			return IRQ_HANDLED;
 
+		/* Codes 0..3 already mean 100 mA. Never wrap to the maximum. */
+		if (regval <= 3)
+			break;
 		regval--;
 
 		err = regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], regval);
@@ -151,6 +161,11 @@ static int max77705_set_integer(struct max77705_charger_data *chg, enum max77705
 	unsigned int regval;
 
 	regval = clamp_val(val, clamp_min, clamp_max) / div;
+	/* CHGIN encodes (code + 1) steps. CC has only six bits. */
+	if (fidx == MAX77705_CHG_CHGIN_LIM)
+		regval--;
+	else if (fidx == MAX77705_CHG_CC_LIM)
+		regval = min(regval, 63u);
 
 	return regmap_field_write(chg->rfield[fidx], regval);
 }
@@ -177,18 +192,42 @@ static int max77705_check_battery(struct max77705_charger_data *chg, int *val)
 	return 0;
 }
 
+/* The user switch in CNFG_09 and the temperature gate in CNFG_00 are
+ * independent. A user request for auto must never defeat a thermal stop.
+ */
+static int max77705_charge_enabled(struct max77705_charger_data *chg, bool *enabled)
+{
+	unsigned int gate, mode;
+	int ret;
+
+	ret = regmap_field_read(chg->rfield[MAX77705_CHG_EN], &gate);
+	if (ret)
+		return ret;
+	ret = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+	if (ret)
+		return ret;
+	*enabled = gate && (mode & MAX77705_CHG_MASK) && !(mode & MAX77705_OTG_CTRL);
+	return 0;
+}
+
 static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
 {
 	struct regmap *regmap = chg->regmap;
-	unsigned int reg_data, chg_en;
+	unsigned int reg_data;
+	bool chg_en;
+	int ret;
 
-	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
+	ret = max77705_charge_enabled(chg, &chg_en);
+	if (ret)
+		return ret;
 	if (!chg_en) {
 		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
 		return 0;
 	}
 
-	regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
+	ret = regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
+	if (ret)
+		return ret;
 	reg_data &= MAX77705_CHG_DTLS;
 
 	switch (reg_data) {
@@ -208,15 +247,24 @@ static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
 static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 {
 	struct regmap *regmap = chg->regmap;
-	unsigned int reg_data, chg_en;
+	unsigned int reg_data;
+	bool chg_en;
+	int ret, online;
 
-	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
+	ret = max77705_charge_enabled(chg, &chg_en);
+	if (ret)
+		return ret;
 	if (!chg_en) {
-		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
+		ret = max77705_get_online(regmap, &online);
+		if (ret)
+			return ret;
+		*val = online ? POWER_SUPPLY_STATUS_NOT_CHARGING : POWER_SUPPLY_STATUS_DISCHARGING;
 		return 0;
 	}
 
-	regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
+	ret = regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
+	if (ret)
+		return ret;
 	reg_data &= MAX77705_CHG_DTLS;
 
 	switch (reg_data) {
@@ -402,6 +450,7 @@ static int max77705_chg_get_property(struct power_supply *psy,
 	struct max77705_charger_data *chg = power_supply_get_drvdata(psy);
 	struct regmap *regmap = chg->regmap;
 	unsigned int chg_en;
+	int ret;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
@@ -413,7 +462,9 @@ static int max77705_chg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		return max77705_get_charge_type(chg, &val->intval);
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
-		regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
+		ret = regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
+		if (ret)
+			return ret;
 		val->intval = chg_en ? POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
 				       POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
 		return 0;
@@ -515,6 +566,81 @@ static void max77705_chgin_isr_work(struct work_struct *work)
 	power_supply_changed(chg->psy_chg);
 }
 
+/* STAR2 limits in tenths of a degree. Require a valid reading inside the
+ * recovery window at startup and after a sensor fault or thermal trip.
+ */
+static bool s9p_charge_blocked(bool blocked, int temp)
+{
+	if (temp <= 0 || temp >= 450)
+		return true;
+	if (temp >= 50 && temp <= 410)
+		return false;
+	return blocked;
+}
+
+static int s9p_charge_apply(struct s9p_charger *s, bool *changed)
+{
+	struct max77705_charger_data *chg = &s->chg;
+	unsigned int mode, charge = 0;
+	int ret = 0, online, err;
+
+	/* Also clear CHG on unplug and on a failed supply check. A new
+	 * connection must wait for the next valid temperature reading.
+	 */
+	if (!s->blocked) {
+		ret = max77705_get_online(chg->regmap, &online);
+		if (!ret && online) {
+			ret = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+			if (!ret && (mode & MAX77705_BUCK_MASK) && !(mode & MAX77705_OTG_CTRL))
+				charge = MAX77705_CHG_MASK;
+		}
+	}
+	/* Leave buck, OTG, boost, current limits and manual inhibit alone. */
+	err = regmap_update_bits_check(chg->regmap, MAX77705_CHG_REG_CNFG_00,
+				       MAX77705_CHG_MASK, charge, changed);
+	return err ?: ret;
+}
+
+static void s9p_charge_monitor(struct work_struct *work)
+{
+	struct s9p_charger *s = container_of(to_delayed_work(work), struct s9p_charger,
+					     thermal_work);
+	struct max77705_charger_data *chg = &s->chg;
+	struct power_supply *bat;
+	union power_supply_propval temp;
+	unsigned int delay = 5000;
+	bool changed = false;
+	int ret = -ENODEV;
+
+	bat = power_supply_get_by_name("max170xx_battery");
+	if (bat) {
+		ret = power_supply_get_property(bat, POWER_SUPPLY_PROP_TEMP, &temp);
+		power_supply_put(bat);
+	}
+	if (ret) {
+		dev_warn_ratelimited(chg->dev, "no battery temperature, inhibiting charge: %d\n",
+				     ret);
+		delay = 1000;
+	}
+	s->blocked = ret || s9p_charge_blocked(s->blocked, temp.intval);
+
+	/* Serialize with muic_vbus(). Never wait on removal of our own work. */
+	if (!device_trylock(chg->dev)) {
+		delay = 100;
+		goto rearm;
+	}
+	ret = s9p_charge_apply(s, &changed);
+	device_unlock(chg->dev);
+	if (ret) {
+		dev_err_ratelimited(chg->dev, "cannot apply charge protection: %d\n", ret);
+		delay = 1000;
+	}
+	if (changed)
+		power_supply_changed(chg->psy_chg);
+rearm:
+	schedule_delayed_work(&s->thermal_work, msecs_to_jiffies(delay));
+}
+
 static int max77705_charger_initialize(struct max77705_charger_data *chg)
 {
 	struct power_supply_battery_info *info;
@@ -552,8 +678,10 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 	if (err)
 		goto err;
 
+	/* Hold the pack off until its thermistor has supplied a valid sample. */
 	err = regmap_field_write(chg->rfield[MAX77705_MODE],
-			MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
+				 of_machine_is_compatible("samsung,star2lte") ?
+				 MAX77705_BUCK_MASK : MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
 	if (err)
 		goto err;
 
@@ -628,6 +756,7 @@ err:
 static int max77705_charger_probe(struct i2c_client *i2c)
 {
 	struct power_supply_config pscfg = {};
+	struct s9p_charger *s;
 	struct max77705_charger_data *chg;
 	struct regmap_irq_chip *chip_desc;
 	struct device *dev;
@@ -636,10 +765,11 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 
 	dev = &i2c->dev;
 
-	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
-	if (!chg)
+	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
+	if (!s)
 		return -ENOMEM;
 
+	chg = &s->chg;
 	chg->dev = dev;
 	i2c_set_clientdata(i2c, chg);
 
@@ -705,7 +835,15 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable charge\n");
 
-	return devm_add_action_or_reset(dev, max77705_charger_disable, chg);
+	ret = devm_add_action_or_reset(dev, max77705_charger_disable, chg);
+	if (ret || !of_machine_is_compatible("samsung,star2lte"))
+		return ret;
+	s->blocked = true;
+	ret = devm_delayed_work_autocancel(dev, &s->thermal_work, s9p_charge_monitor);
+	if (ret)
+		return ret;
+	schedule_delayed_work(&s->thermal_work, msecs_to_jiffies(1000));
+	return 0;
 }
 
 static const struct of_device_id max77705_charger_of_match[] = {

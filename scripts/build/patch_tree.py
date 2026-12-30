@@ -380,6 +380,13 @@ insert_after(
     "s9p-g3d.o",
 )
 
+insert_after(
+    "drivers/soc/samsung/Makefile",
+    "s9p-g3d.o",
+    "obj-$(CONFIG_S9P_MIF)\t\t+= s9p-mif.o\n",
+    "s9p-mif.o",
+)
+
 acpm_kconfig = f"""config S9P_ACPM
 {TAB}bool "ACPM MFD mailbox access (Exynos 9810 S2MPS18)"
 {TAB}depends on ARCH_EXYNOS
@@ -387,7 +394,6 @@ acpm_kconfig = f"""config S9P_ACPM
 {TAB}  The S2MPS18 main PMIC is behind the APM firmware; this speaks the
 {TAB}  vendor acpm_ipc/acpm_mfd protocol (channel 2) so in-kernel code can
 {TAB}  set BUCK rails. Used by s9p-cpufreq and s9p-g3d.
-
 """
 soc_kc_path = "drivers/soc/samsung/Kconfig"
 soc_kc = (src / soc_kc_path).read_text()
@@ -396,6 +402,20 @@ if "config S9P_ACPM" not in soc_kc:
     print(f"{soc_kc_path}: S9P_ACPM added")
 else:
     print(f"{soc_kc_path}: S9P_ACPM already there")
+
+insert_before(
+    soc_kc_path,
+    "config S9P_ACPM\n",
+    f"""config S9P_MIF
+{TAB}bool "Galaxy S9+ console memory frequency governor"
+{TAB}depends on S9P_ACPM && NO_HZ_COMMON
+{TAB}help
+{TAB}  Scale LPDDR4X through ACPM channel 0 after boot. This is for the
+{TAB}  single-display TTY build without the optional DisplayPort modules.
+
+""",
+    "config S9P_MIF",
+)
 
 cpufreq_mk = (src / "drivers/cpufreq/Makefile").read_text()
 if "s9p-cpufreq.o" not in cpufreq_mk:
@@ -415,7 +435,6 @@ if "ARM_S9P_CPUFREQ" not in cpufreq_kc:
 {TAB}  Scales both clusters with the vendor PLL table entries and sets the
 {TAB}  BUCK rails through the APM firmware. The ACPM DVFS plugin refuses
 {TAB}  this port, so the vendor's own acme path is not available.
-
 """
     (src / "drivers/cpufreq/Kconfig").write_text(cpufreq_kc)
     print("drivers/cpufreq/Kconfig: ARM_S9P_CPUFREQ added")

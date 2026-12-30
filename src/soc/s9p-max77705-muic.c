@@ -17,11 +17,19 @@
  * D+/D- however well the SoC PHY is configured. This driver does the one
  * thing that is needed: it routes D+/D- to the AP, and repeats that whenever
  * VBUS reappears.
+ *
+ * On the dual-role board the same MCU reports the CC power role. Follow
+ * it here so one driver owns the connector throughout boot and hotplug.
  */
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/iopoll.h>
+#include <linux/jiffies.h>
+#include <linux/mfd/max77705-private.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/power/max77705_charger.h>
+#include <linux/usb/role.h>
 #include <linux/workqueue.h>
 
 #define REG_UIC_HW_REV		0x00
@@ -31,14 +39,27 @@
 #define REG_PD_INT		0x04
 #define REG_VDM_INT		0x05
 #define REG_USBC_STATUS1	0x06
+#define  USBC_STATUS1_VBADC	GENMASK(7, 4)
 #define REG_USBC_STATUS2	0x07
 #define REG_BC_STATUS		0x08
 #define  BC_STATUS_VBUSDET		BIT(7)
 #define  BC_STATUS_PRCHGTYP_MASK	(0x7 << 3)
 #define  BC_STATUS_DCDTMO		BIT(2)
 #define  BC_STATUS_CHGTYP_MASK		(0x3 << 0)
+#define  BC_STATUS_USB			0x01
 #define REG_CC_STATUS0		0x0a
+#define  CC_STATUS0_CC1		BIT(6)
+#define  CC_STATUS0_CC2		BIT(7)
+#define  CC_STATUS0_VCONN	BIT(3)
+#define  CC_STATUS0_STAT	GENMASK(2, 0)
+#define  CCSTAT_SINK		1
+#define  CCSTAT_SOURCE		2
 #define REG_CC_STATUS1		0x0b
+#define  CC_STATUS1_VCONN_FAULT	GENMASK(5, 4)
+#define  CC_STATUS1_SOURCE_ERR	BIT(2)
+#define  CC_STATUS1_WATER	BIT(1)
+#define  CC_STATUS1_FAULTS	(CC_STATUS1_VCONN_FAULT | CC_STATUS1_SOURCE_ERR | \
+				 CC_STATUS1_WATER)
 #define REG_PD_STATUS0		0x0c
 #define REG_PD_STATUS1		0x0d
 #define REG_UIC_INT_M		0x0e
@@ -53,6 +74,7 @@
 #define OPCODE_BC_CTRL1_WRITE	0x02
 #define OPCODE_CONTROL1_READ	0x05
 #define OPCODE_CONTROL1_WRITE	0x06
+#define OPCODE_AUTO_VBUS	0x54
 
 /*
  * CONTROL1: NoBCComp[7] RCPS[6] COMP2SW(D+)[5:3] COMN1SW(D-)[2:0]
@@ -65,12 +87,23 @@ static int s9p_muic_path = COM_USB;
 module_param_named(path, s9p_muic_path, int, 0644);
 MODULE_PARM_DESC(path, "CONTROL1 switch value to apply (0x09 USB, 0x3f open, -1 none)");
 
-static int s9p_muic_poll_ms = 2000;
-module_param_named(poll_ms, s9p_muic_poll_ms, int, 0644);
+static int s9p_muic_poll_ms = 50;
+module_param_named(poll_ms, s9p_muic_poll_ms, int, 0444);
+MODULE_PARM_DESC(poll_ms, "USB-C polling interval during transitions and while sourcing VBUS");
+
+#define MUIC_IDLE_MS	200
 
 struct s9p_muic {
 	struct i2c_client *client;
 	struct delayed_work work;
+	struct usb_role_switch *sw;
+	bool host;
+	bool boost;
+	bool probe_adapter;
+	bool adapter_tried;
+	u8 adapter_cc;
+	unsigned long adapter_ready;
+	int last_cc;
 	u8 last_bc;
 	bool applied;
 };
@@ -131,13 +164,18 @@ static int muic_set_path(struct s9p_muic *m, u8 val)
 	u8 res[4] = {};
 	int ret;
 
+	m->applied = false;
 	ret = muic_opcode_write(m, OPCODE_CONTROL1_WRITE, &val, 1);
 	if (ret) {
-		dev_err(&m->client->dev, "CONTROL1 write failed: %d\n", ret);
+		dev_err_ratelimited(&m->client->dev, "CONTROL1 write failed: %d\n", ret);
 		return ret;
 	}
 	msleep(20);
-	muic_opcode_result(m, res, sizeof(res));
+	ret = muic_opcode_result(m, res, sizeof(res));
+	if (ret != sizeof(res) || res[0] != OPCODE_CONTROL1_WRITE) {
+		dev_warn_ratelimited(&m->client->dev, "missing CONTROL1 response\n");
+		return ret < 0 ? ret : -EIO;
+	}
 	dev_info(&m->client->dev,
 		 "CONTROL1 <= %02x, MCU answered %02x %02x %02x %02x\n",
 		 val, res[0], res[1], res[2], res[3]);
@@ -145,27 +183,235 @@ static int muic_set_path(struct s9p_muic *m, u8 val)
 	return 0;
 }
 
+/* The charger driver owns the current limit and the charger/buck bits.
+ * Only change OTG and BOOST. Take a fresh reference on each transition:
+ * a keyboard can be attached before the charger finishes probing.
+ * STAR2 also clears CHG when starting boost, but never enables CHG here.
+ */
+static int muic_vbus(struct s9p_muic *m, bool on)
+{
+	struct device *dev = &m->client->dev;
+	struct device_node *np;
+	struct i2c_client *chg;
+	struct regmap *map;
+	unsigned int status, mask = MAX77705_OTG_CTRL;
+	int ret = -ENODEV;
+
+	np = of_parse_phandle(dev->of_node, "power-supplies", 0);
+	if (!np)
+		return -ENODEV;
+	chg = of_find_i2c_device_by_node(np);
+	of_node_put(np);
+	if (!chg)
+		return -ENODEV;
+	device_lock(&chg->dev);
+	map = device_is_bound(&chg->dev) ? dev_get_regmap(&chg->dev, NULL) : NULL;
+	if (map) {
+		if (on) {
+			ret = regmap_read(map, MAX77705_CHG_REG_INT_OK, &status);
+			if (ret)
+				goto unlock;
+			if (status & MAX77705_CHGIN_OK) {
+				ret = -EBUSY;
+				goto unlock;
+			}
+			/* Interlock for a fast sink-to-host swap: clear CHG in the
+			 * same write. Only the temperature monitor may restore it.
+			 */
+			if (of_machine_is_compatible("samsung,star2lte"))
+				mask |= MAX77705_CHG_MASK;
+		}
+		/* A timed-out write may have reached the chip. Keep trying to
+		 * turn VBUS off until a read/modify/write succeeds.
+		 */
+		if (on)
+			m->boost = true;
+		ret = regmap_update_bits(map, MAX77705_CHG_REG_CNFG_00,
+					 mask, on ? MAX77705_OTG_CTRL : 0);
+	}
+unlock:
+	device_unlock(&chg->dev);
+	put_device(&chg->dev);
+	if (ret) {
+		dev_err_ratelimited(dev, "VBUS %s failed: %d\n", on ? "on" : "off", ret);
+		return ret;
+	}
+	m->boost = on;
+	dev_info(dev, "VBUS %s\n", on ? "on" : "off");
+	return 0;
+}
+
+static bool muic_source(int cc)
+{
+	return cc >= 0 && (cc & CC_STATUS0_STAT) == CCSTAT_SOURCE;
+}
+
+/* A USB-C dock can set VCONN (48 or 88) before VBUS rises. VCONN can
+ * change during boost without changing the active pin or the power role.
+ * Keep the raw byte for debounce and the final check before enabling VBUS.
+ */
+static bool muic_cc_matches(int cc, int expected)
+{
+	return cc >= 0 && !((cc ^ expected) & ~CC_STATUS0_VCONN);
+}
+
+/* On star2lte with USBC 13/32 a passive adapter sets BC=01, then reports
+ * only the active pin (40 or 80). CCSTAT_SOURCE appears only after VBUS
+ * rises. Debounce this specific combination and try once per insertion.
+ */
+static bool muic_adapter_ready(struct s9p_muic *m, int cc, int bc)
+{
+	if (!m->probe_adapter)
+		return false;
+	if (!cc && !bc)
+		m->adapter_tried = false;
+	if (m->adapter_tried || m->host || m->boost ||
+	    (!muic_cc_matches(cc, CC_STATUS0_CC1) &&
+	     !muic_cc_matches(cc, CC_STATUS0_CC2)) ||
+	    bc != BC_STATUS_USB || muic_read(m, REG_CC_STATUS1) != 0) {
+		m->adapter_cc = 0;
+		return false;
+	}
+	if (m->adapter_cc != cc) {
+		m->adapter_cc = cc;
+		m->adapter_ready = jiffies + msecs_to_jiffies(200);
+		return false;
+	}
+	return time_after_eq(jiffies, m->adapter_ready);
+}
+
+static bool muic_confirm_source(struct s9p_muic *m, int pin)
+{
+	int cc, ret;
+
+	/* Stop immediately on detach, a sink, a pin change or a read error.
+	 * The tested adapter goes from 40 to 42 within 20 ms of boost.
+	 */
+	ret = read_poll_timeout(muic_read, cc, !muic_cc_matches(cc, pin),
+				10000, 200000, true, m, REG_CC_STATUS0);
+	if (ret || !muic_cc_matches(cc, pin | CCSTAT_SOURCE)) {
+		dev_warn(&m->client->dev, "OTG source not confirmed: CC_STATUS0 %02x\n", cc);
+		return false;
+	}
+	return true;
+}
+
+static void muic_update_role(struct s9p_muic *m, int cc, int bc)
+{
+	struct device *dev = &m->client->dev;
+	bool adapter = muic_adapter_ready(m, cc, bc);
+	bool host = muic_source(cc) || adapter;
+	enum usb_role role = host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
+	int ret, voltage, cc1;
+
+	if (host == m->host && host == m->boost)
+		return;
+	if (m->boost && !m->host) {
+		muic_vbus(m, false);
+		return;
+	}
+	if (host) {
+		/* Never turn on the boost into an externally powered port. */
+		if (bc < 0 || (bc & BC_STATUS_VBUSDET))
+			return;
+		if (!m->sw) {
+			struct usb_role_switch *sw = usb_role_switch_get(dev);
+
+			if (IS_ERR_OR_NULL(sw)) {
+				dev_warn_ratelimited(dev, "waiting for DWC3 role switch\n");
+				return;
+			}
+			m->sw = sw;
+		}
+		/* The MCU opens D+/D- at detach. Route them before powering the
+		 * peripheral, then check the cable again after the opcode delay.
+		 */
+		if (muic_set_path(m, COM_USB))
+			return;
+		voltage = muic_read(m, REG_USBC_STATUS1);
+		cc1 = muic_read(m, REG_CC_STATUS1);
+		bc = muic_read(m, REG_BC_STATUS);
+		if (voltage < 0 || (voltage & USBC_STATUS1_VBADC) ||
+		    cc1 < 0 || (cc1 & CC_STATUS1_FAULTS) ||
+		    bc < 0 || (bc & BC_STATUS_VBUSDET) ||
+		    cc != muic_read(m, REG_CC_STATUS0))
+			return;
+		if (adapter && (bc != BC_STATUS_USB || cc1))
+			return;
+		ret = muic_vbus(m, true);
+		if (adapter && m->boost)
+			m->adapter_tried = true;
+		if (ret || (adapter && !muic_confirm_source(m, cc))) {
+			if (m->boost)
+				muic_vbus(m, false);
+			return;
+		}
+	} else if (m->boost && muic_vbus(m, false)) {
+		return;
+	}
+	ret = usb_role_switch_set_role(m->sw, role);
+	if (ret) {
+		dev_err_ratelimited(dev, "USB role %s failed: %d\n", usb_role_string(role), ret);
+		if (host)
+			muic_vbus(m, false);
+		return;
+	}
+	m->host = host;
+	dev_info(dev, "requested USB role %s\n", usb_role_string(role));
+}
+
+/* Slow down only after two identical empty or powered sink samples.
+ * Keep the fast path for debounce, read errors and all VBUS shutdowns.
+ */
+static int muic_poll_interval(struct s9p_muic *m, int cc, int bc)
+{
+	if (m->host || m->boost || cc < 0 || bc < 0 ||
+	    cc != m->last_cc || bc != m->last_bc)
+		return s9p_muic_poll_ms;
+	if ((!cc && !bc) || (m->applied && (bc & BC_STATUS_VBUSDET) &&
+			     (cc & CC_STATUS0_STAT) == CCSTAT_SINK))
+		return max(s9p_muic_poll_ms, MUIC_IDLE_MS);
+	return s9p_muic_poll_ms;
+}
+
 static void muic_poll(struct work_struct *work)
 {
 	struct s9p_muic *m = container_of(work, struct s9p_muic, work.work);
 	int bc = muic_read(m, REG_BC_STATUS);
+	int cc = muic_read(m, REG_CC_STATUS0);
+	int interval = muic_poll_interval(m, cc, bc);
 
+	/* Read the live CC level, including at boot. The MUIC has no IRQ in
+	 * this DT and a clear-on-read interrupt can miss a whole transition.
+	 */
+	if (cc != m->last_cc) {
+		dev_info(&m->client->dev, "CC_STATUS0 %02x\n", cc);
+		/* On a fast host-to-PC swap VBUS may never sample low. */
+		if (cc >= 0 && (cc & CC_STATUS0_STAT) == CCSTAT_SINK &&
+		    (m->last_cc < 0 || (m->last_cc & CC_STATUS0_STAT) != CCSTAT_SINK))
+			m->applied = false;
+		m->last_cc = cc;
+	}
+	muic_update_role(m, cc, bc);
 	if (bc >= 0 && (u8)bc != m->last_bc) {
 		dev_info(&m->client->dev, "BC_STATUS %02x -> %02x\n",
 			 m->last_bc, bc);
 		/* VBUS came back: the MCU may have dropped the switch setting */
-		if ((bc & BC_STATUS_VBUSDET) && !(m->last_bc & BC_STATUS_VBUSDET)
-		    && s9p_muic_path >= 0)
-			muic_set_path(m, s9p_muic_path);
+		if ((bc & BC_STATUS_VBUSDET) && !(m->last_bc & BC_STATUS_VBUSDET))
+			m->applied = false;
 		m->last_bc = bc;
 	}
+	if (!m->boost && !m->applied && bc >= 0 && (bc & BC_STATUS_VBUSDET) &&
+	    s9p_muic_path >= 0)
+		muic_set_path(m, s9p_muic_path);
 	if (s9p_muic_poll_ms > 0)
-		schedule_delayed_work(&m->work, msecs_to_jiffies(s9p_muic_poll_ms));
+		schedule_delayed_work(&m->work, msecs_to_jiffies(interval));
 }
 
 static int s9p_muic_probe(struct i2c_client *client)
 {
 	struct s9p_muic *m;
+	u8 manual = 0;
 	int hw, fw, bc;
 
 	m = devm_kzalloc(&client->dev, sizeof(*m), GFP_KERNEL);
@@ -183,6 +429,16 @@ static int s9p_muic_probe(struct i2c_client *client)
 		 hw, fw);
 	muic_log_status(m, "at probe");
 
+	/* As in s9p-usbc, leave VBUS control to the AP. */
+	if (of_property_present(client->dev.of_node, "power-supplies")) {
+		if (muic_opcode_write(m, OPCODE_AUTO_VBUS, &manual, 1))
+			dev_warn(&client->dev, "cannot disable MCU auto-VBUS\n");
+		else if (hw == 0x13 && fw == 0x32 &&
+			 of_device_is_compatible(of_root, "samsung,star2lte"))
+			m->probe_adapter = true;
+		msleep(20);
+	}
+	m->last_cc = -1;
 	bc = muic_read(m, REG_BC_STATUS);
 	m->last_bc = bc < 0 ? 0 : bc;
 
@@ -197,11 +453,23 @@ static int s9p_muic_probe(struct i2c_client *client)
 	return 0;
 }
 
-static void s9p_muic_remove(struct i2c_client *client)
+static void s9p_muic_shutdown(struct i2c_client *client)
 {
 	struct s9p_muic *m = i2c_get_clientdata(client);
 
 	cancel_delayed_work_sync(&m->work);
+	if (m->boost)
+		muic_vbus(m, false);
+}
+
+static void s9p_muic_remove(struct i2c_client *client)
+{
+	struct s9p_muic *m = i2c_get_clientdata(client);
+
+	s9p_muic_shutdown(client);
+	if (m->host)
+		usb_role_switch_set_role(m->sw, USB_ROLE_DEVICE);
+	usb_role_switch_put(m->sw);
 }
 
 static const struct of_device_id s9p_muic_of_match[] = {
@@ -217,6 +485,7 @@ static struct i2c_driver s9p_muic_driver = {
 	},
 	.probe	= s9p_muic_probe,
 	.remove	= s9p_muic_remove,
+	.shutdown = s9p_muic_shutdown,
 };
 module_i2c_driver(s9p_muic_driver);
 

@@ -1,0 +1,46 @@
+#!/bin/bash
+# Keep these modules private: udev must not bind the second MAX77705 driver
+# by its shared OF alias before the built-in MUIC driver has let go.
+set -euo pipefail
+cd "$(dirname "$0")/$(uname -r)"
+grep -zqx 'samsung,star2lte' /proc/device-tree/compatible
+gzip -dc /proc/config.gz | sha256sum --check --status kernel.sha256 || {
+    echo 'Keyboard modules do not match the running kernel configuration' >&2
+    exit 1
+}
+[[ ${1:-} != --check ]] || exit 0
+[[ ! -d /sys/module/s9p_usbhost ]] || exit 0
+
+muic=/sys/bus/i2c/drivers/s9p-max77705-muic
+usbc=/sys/bus/i2c/drivers/s9p-max77705-usbc
+devices=("$muic"/*-0025)
+[[ ${#devices[@]} == 1 && -L ${devices[0]} ]] || {
+    echo 'Expected one MAX77705 bound to the MUIC driver' >&2
+    exit 1
+}
+dev=${devices[0]##*/}
+
+# A watchdog reset during controller setup must leave the next boot with
+# the original USB console. Remove the marker only after a clean handover.
+marker=/var/lib/s9p-usb-keyboard/loading
+touch "$marker"
+sync -f "$marker"
+for driver in hid usbhid hid-generic; do
+    [[ -d /sys/module/${driver//-/_} ]] || insmod "./$driver.ko"
+done
+insmod ./s9p-usbc.ko altmode=0
+restore_muic() {
+    if [[ -L $usbc/$dev ]]; then echo "$dev" > "$usbc/unbind"; fi
+    if [[ ! -L $muic/$dev ]]; then echo "$dev" > "$muic/bind"; fi
+    rmmod s9p_usbc
+}
+trap restore_muic EXIT
+echo "$dev" > "$muic/unbind"
+echo "$dev" > "$usbc/bind"
+[[ -L $usbc/$dev ]]
+sleep 1
+insmod ./s9p-usbhost.ko
+trap - EXIT
+sleep 5
+rm -f "$marker"
+echo 'USB keyboard drivers loaded; USB role follows the Type-C connection'

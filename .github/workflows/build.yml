@@ -9,6 +9,8 @@ on:
     paths:
       - 'src/**'
       - 'scripts/build/**'
+      - 'scripts/flash/twrp-update-binary.sh'
+      - 'scripts/install-usb-keyboard.py'
       - 'device/**'
       - 'image/**'
       - 'firmware/**'
@@ -50,6 +52,9 @@ jobs:
       - name: Kernel (build_stable.sh)
         run: sudo -E scripts/build/build_stable.sh
 
+      - name: Display switching, rollback and full-sleep recovery simulations
+        run: python3 scripts/ci/test-fhd.py
+
       - name: Boot image (pack_uniloader.sh, official TWRP 3.3.1-0 as template)
         run: |
           curl -fsSL -e https://dl.twrp.me/star2lte/twrp-3.3.1-0-star2lte.img.html \
@@ -62,7 +67,8 @@ jobs:
         run: |
           out=$(ls -d dist/m71-* | tail -1)
           python3 - "$out/boot.img" dist/uniloader/boot-s9plus.img <<'PY'
-          import struct, sys
+          import struct, sys, zlib
+          from pathlib import Path
           sys.path.insert(0, "scripts/build")
           from boot_parts import parts
           for path in sys.argv[1:]:
@@ -75,8 +81,36 @@ jobs:
           assert kernel[56:60] == b"ARM\x64", "not an arm64 Image"
           assert struct.unpack_from("<Q", kernel, 8)[0] == 0x80000, "text_offset not fixed up"
           print("text_offset 0x80000, ARM64 magic ok")
+          out = Path(sys.argv[1]).parent
+          assert kernel in p["kernel"] and (out / "exynos9810-star2lte.dtb").read_bytes() in p["kernel"]
+          config = zlib.decompress(kernel[kernel.index(b"IKCFG_ST") + 8:], 31)
+          assert config == (out / "kernel.config").read_bytes()
+          assert b"s9p_decon.panel_sleep=0" in config and b"systemd.mask=s9p-usb-keyboard.service" in config
+          assert b"CONFIG_CMDLINE_FORCE=y\n" in config and b"s9p_decon.resolution=720" in config
+          assert b"CONFIG_USB_CONFIGFS_ACM=y\n" in config
+          for name in (b"IIO", b"EXYNOS_ADC", b"BATTERY_MAX17042", b"CHARGER_MAX77705", b"S9P_MIF"):
+              assert b"CONFIG_" + name + b"=y\n" in config, name
+          assert b"CONFIG_SECURITY_LANDLOCK=y\n" in config and b'CONFIG_LSM="landlock,' in config
+          assert b"CONFIG_BRCMFMAC_PCIE=y\n" in config and b"CONFIG_PCIE_EXYNOS9810=y\n" in config
+          for name in (b"brcmfmac4361-pcie.bin", b"brcmfmac4361-pcie.txt", b"brcmfmac4361-pcie.clm_blob"):
+              assert name in config
           PY
+          dtb="$out/exynos9810-star2lte.dtb"
+          python3 scripts/ci/test-power.py "$dtb"
+          test "$(fdtget -tx "$dtb" /soc@0/decon@16030000 reg)" = '16030000 10000 16070000 7000 16021000 1000'
+          usb=/soc@0/usb@10c00000
+          muic=/soc@0/i2c@14360000/muic@25
+          test "$(fdtget -ts "$dtb" "$usb" dr_mode)" = otg
+          test "$(fdtget -ts "$dtb" "$usb" role-switch-default-mode)" = peripheral
+          fdtget "$dtb" "$usb" usb-role-switch
+          endpoint=$(fdtget "$dtb" "$usb/port/endpoint" phandle)
+          test "$(fdtget "$dtb" "$muic/port/endpoint" remote-endpoint)" = "$endpoint"
           ls -l dist/uniloader/
+
+      - name: Pack and verify the wrapped BOOT update
+        run: |
+          python3 scripts/build/pack_twrp.py dist/uniloader/boot-s9plus.img --output-dir "$RUNNER_TEMP/twrp"
+          (cd "$RUNNER_TEMP/twrp" && sha256sum -c boot-s9plus-boot-only.zip.sha256)
 
       - name: Logs
         if: failure()
@@ -87,7 +121,7 @@ jobs:
           python3 scripts/ci/annotate_tail.py /tmp/fail.log kernel
 
   rootfs:
-    name: Ubuntu root filesystem
+    name: Arch Linux ARM console image
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -96,8 +130,21 @@ jobs:
       - name: Host packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends debootstrap qemu-user-static \
-            binfmt-support e2fsprogs openssl python3 curl git
+          sudo apt-get install -y -qq --no-install-recommends libarchive-tools gpg gpgv \
+            qemu-user-static qemu-system-arm e2fsprogs openssl python3 curl
+          sudo systemctl restart systemd-binfmt.service
+          grep -q '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
+
+      - name: Panel recovery with simulated sysfs
+        run: bash scripts/ci/test-green-screen.sh
+
+      - name: Keyboard transfer with serial terminal job control
+        run: python3 scripts/ci/test-keyboard-transfer.py
+
+      - name: TWRP ZIP builder and simulated recovery installation
+        run: |
+          python3 scripts/ci/test-twrp-zip.py
+          TWRP_TEST_SHELL=/bin/sh python3 scripts/ci/test-twrp-zip.py
 
       - name: image/build-image.sh
         env:
@@ -110,33 +157,37 @@ jobs:
         run: |
           ls -l /mnt/image-out
           cd /mnt/image-out && sha256sum -c SHA256SUMS
-          sudo e2fsck -fn /mnt/image-out/s9plus-rootfs.img
-          sudo mkdir -p /mnt/r && sudo mount -o loop,ro /mnt/image-out/s9plus-rootfs.img /mnt/r
-          test -f /mnt/r/usr/sbin/gdm3
+          img=/mnt/image-out/s9plus-arch-rootfs.img
+          sudo e2fsck -fn "$img"
+          sudo mkdir -p /mnt/r && sudo mount -o loop,ro "$img" /mnt/r
+          grep -qx ID=archarm /mnt/r/usr/lib/os-release
+          test -x /mnt/r/sbin/init
           test -L /mnt/r/lib && test -e /mnt/r/lib/ld-linux-aarch64.so.1
-          test -f /mnt/r/usr/lib/firmware/brcm/brcmfmac4361-pcie.bin
-          test ! -e /mnt/r/etc/ssh/ssh_host_ed25519_key
-          sudo grep -q '^root:[!*]' /mnt/r/etc/shadow
-          grep -q '^PAN_MAX_AFBC_PACKING_RATIO=0' /mnt/r/etc/environment
+          test -x /mnt/r/usr/local/sbin/s9p-green-screen
+          test -f /mnt/r/etc/udev/rules.d/80-s9p-serial.rules
+          test ! -e /mnt/r/etc/systemd/system/s9p-usb-keyboard.service
+          test ! -e /mnt/r/usr/local/lib/s9p-usb-keyboard
+          test ! -e /mnt/r/tmp/qemu-aarch64-static
+          test ! -e /mnt/r/tmp/build-keys
+          test ! -e /mnt/r/etc/pacman.d/gnupg/.s9p-initialized
+          test -L /mnt/r/etc/systemd/system/multi-user.target.wants/NetworkManager.service
+          test -x /mnt/r/usr/bin/nmtui
+          sudo grep -q '^alarm:!' /mnt/r/etc/shadow
           sudo umount /mnt/r
 
-      - name: First boot in a VM (scripts/ci/vm-boot-test.sh)
+      - name: First boot and login in an ARM64 VM
         env:
           IMAGE_PASSWORD: ci-only-not-a-real-password
-          HOSTNAME_EXPECTED: s9plus
-          # the S9+ kernel has no zram; these need the phone's hardware
-          EXPECT_ZRAM: '0'
-          DEVICE_UNITS: usb-gadget.service s9p-charger.service s9p-stability.service
         run: |
-          sudo apt-get install -y -qq --no-install-recommends qemu-system-arm sshpass zstd
           set -o pipefail
-          sudo -E scripts/ci/vm-boot-test.sh /mnt/image-out/s9plus-rootfs.img vda 2>&1 | tee /tmp/vm.log
+          sudo chown "$USER" /mnt/s9plus-image
+          WORK=/mnt/s9plus-image python3 scripts/ci/arch-boot-test.py /mnt/image-out/s9plus-arch-rootfs.img 2>&1 | tee /tmp/vm.log
 
       - name: Logs
         if: failure()
         run: |
           if [ -f /tmp/vm.log ]; then
-            python3 scripts/ci/annotate_tail.py /tmp/vm.log vm-boot-test.sh
+            python3 scripts/ci/annotate_tail.py /tmp/vm.log arch-boot-test.py
           else
             python3 scripts/ci/annotate_tail.py /tmp/image.log build-image.sh
           fi

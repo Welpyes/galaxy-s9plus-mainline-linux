@@ -87,7 +87,13 @@ build() {
 }
 
 tried=""
-for net in "$MODE" ncm ecm rndis ""; do
+# The TTY-only image needs just ACM, including on the first attempt.
+if [ "$MODE" = acm ]; then
+    set -- ""
+else
+    set -- "$MODE" ncm ecm rndis ""
+fi
+for net in "$@"; do
     case " $tried " in *" ${net:-none} "*) continue ;; esac
     case "$net" in ncm|ecm|rndis|"") ;; *) continue ;; esac
     tried="$tried ${net:-none}"

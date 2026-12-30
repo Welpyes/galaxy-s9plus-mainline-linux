@@ -1,4 +1,4 @@
-"""Write the Ubuntu rootfs image onto this S9+ USERDATA from its running TWRP.
+"""Write a raw ext4 rootfs image onto this S9+ USERDATA from its running TWRP.
 
 TWRP's adbd accepts `exec-in` but discards the stream, so the image goes over
 `adb push` (binary safe) in chunks and is written with dd. Every chunk is

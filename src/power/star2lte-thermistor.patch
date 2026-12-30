@@ -1,0 +1,171 @@
+Exynos9810 ADC and STAR2 battery thermistor for Linux 7.1.
+
+Adapted from android_kernel_samsung_exynos9810-mainline e4f2e1655694
+and bafc7a338d8a. Use raw ADC codes, reject disconnected sensors and
+only update gauge compensation if the firmware selected external input.
+
+diff --git a/drivers/iio/adc/exynos_adc.c b/drivers/iio/adc/exynos_adc.c
+--- a/drivers/iio/adc/exynos_adc.c
++++ b/drivers/iio/adc/exynos_adc.c
+@@ -42,2 +42,3 @@
++#define ADC_EXYNOS9810_DAT	0x08
+ #define ADC_V2_CON1(x)		((x) + 0x00)
+ #define ADC_V2_CON2(x)		((x) + 0x04)
+@@ -71,2 +72,3 @@
+ /* Bit definitions for ADC_V2 */
++#define ADC_V2_CON1_SOFT_NON_RESET	BIT(1)
+ #define ADC_V2_CON1_SOFT_RESET	(1u << 2)
+@@ -129,2 +131,3 @@ struct exynos_adc_data {
+ 	int phy_offset;
++	u32 dat_offset;
+ 	u32 mask;
+@@ -400,2 +403,20 @@
++static void exynos_adc_exynos9810_init_hw(struct exynos_adc *info)
++{
++	writel(ADC_V2_CON1_SOFT_RESET, ADC_V2_CON1(info->regs));
++	writel(ADC_V2_CON1_SOFT_NON_RESET, ADC_V2_CON1(info->regs));
++	writel(ADC_V2_CON2_C_TIME(6), ADC_V2_CON2(info->regs));
++	writel(1, ADC_V2_INT_EN(info->regs));
++}
++
++static const struct exynos_adc_data exynos9810_adc_data = {
++	.num_channels	= MAX_ADC_V1_CHANNELS,
++	.mask		= ADC_DATX_MASK,
++	.dat_offset	= ADC_EXYNOS9810_DAT,
++	.init_hw	= exynos_adc_exynos9810_init_hw,
++	.exit_hw	= exynos_adc_v2_exit_hw,
++	.clear_irq	= exynos_adc_v2_clear_irq,
++	.start_conv	= exynos_adc_v2_start_conv,
++};
++
+ static const struct of_device_id exynos_adc_match[] = {
+ 	{
+@@ -420,3 +441,6 @@
+ 		.compatible = "samsung,exynos7-adc",
+ 		.data = &exynos7_adc_data,
++	}, {
++		.compatible = "samsung,exynos9810-adc",
++		.data = &exynos9810_adc_data,
+ 	},
+@@ -489,4 +513,7 @@ static irqreturn_t exynos_adc_isr(int irq, void *dev_id)
+ 	/* Read value */
+-	info->value = readl(ADC_V1_DATX(info->regs)) & mask;
++	if (info->data->dat_offset)
++		info->value = readl(info->regs + info->data->dat_offset) & mask;
++	else
++		info->value = readl(ADC_V1_DATX(info->regs)) & mask;
+
+ 	/* clear irq */
+diff --git a/drivers/power/supply/max17042_battery.c b/drivers/power/supply/max17042_battery.c
+--- a/drivers/power/supply/max17042_battery.c
++++ b/drivers/power/supply/max17042_battery.c
+@@ -12,2 +12,4 @@
+ #include <linux/devm-helpers.h>
++#include <linux/fixp-arith.h>
++#include <linux/iio/consumer.h>
+ #include <linux/init.h>
+@@ -64,2 +66,6 @@ struct max17042_chip {
+ 	int    task_period;
++	struct iio_channel *therm;
++	u32 *therm_table;
++	int therm_cells;
++	bool external_temp;
+ };
+@@ -98,2 +104,67 @@
++/* STAR2's MAX77705 relies on the AP to measure the pack thermistor. */
++static int max17042_init_thermistor(struct max17042_chip *chip)
++{
++	struct device *dev = chip->dev;
++	const char *prop = "temperature-lookup-table";
++	unsigned int config;
++	int n, i, ret;
++	u32 *t;
++
++	if (!of_device_is_compatible(dev->of_node, "maxim,max77705-battery") ||
++	    !of_machine_is_compatible("samsung,star2lte"))
++		return 0;
++
++	n = device_property_count_u32(dev, prop);
++	if (n < 4 || n % 2)
++		return -EINVAL;
++	t = devm_kcalloc(dev, n, sizeof(*t), GFP_KERNEL);
++	if (!t)
++		return -ENOMEM;
++	ret = device_property_read_u32_array(dev, prop, t, n);
++	if (ret)
++		return ret;
++	for (i = 0; i < n; i += 2) {
++		if ((s32)t[i] < -20000 || (s32)t[i] > 90000 ||
++		    !t[i + 1] || t[i + 1] >= 4095 ||
++		    (i && ((s32)t[i] <= (s32)t[i - 2] || t[i + 1] >= t[i - 1])))
++			return -EINVAL;
++	}
++	chip->therm_table = t;
++	chip->therm_cells = n;
++	chip->therm = devm_iio_channel_get(dev, "thermistor");
++	if (IS_ERR(chip->therm))
++		return PTR_ERR(chip->therm);
++	ret = regmap_read(chip->regmap, MAX17042_CONFIG, &config);
++	if (ret)
++		return ret;
++	chip->external_temp = config & BIT(8);
++	dev_info(dev, "pack thermistor on ADC, external compensation %s\n",
++		 chip->external_temp ? "on" : "off");
++	return 0;
++}
++
++static int max17042_read_thermistor(struct max17042_chip *chip, int *temp)
++{
++	const u32 *t = chip->therm_table;
++	int i, raw, ret;
++
++	ret = iio_read_channel_raw(chip->therm, &raw);
++	if (ret < 0 || raw > (int)t[1] || raw < (int)t[chip->therm_cells - 1]) {
++		dev_warn_ratelimited(chip->dev, "pack thermistor unavailable\n");
++		return -ENODATA;
++	}
++	for (i = 2; i < chip->therm_cells; i += 2) {
++		if (raw < (int)t[i + 1])
++			continue;
++		*temp = fixp_linear_interpolate(t[i - 1], (s32)t[i - 2],
++						t[i + 1], (s32)t[i], raw) / 100;
++		if (chip->external_temp && regmap_write(chip->regmap, MAX17042_TEMP,
++						       (u16)(*temp * 256 / 10)))
++			dev_warn_ratelimited(chip->dev, "temperature compensation failed\n");
++		return 0;
++	}
++	return -ENODATA;
++}
++
+ static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
+ {
+@@ -104,2 +175,5 @@ static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
++	if (chip->therm)
++		return max17042_read_thermistor(chip, temp);
++
+ 	ret = regmap_read(map, MAX17042_TEMP, &data);
+ 	if (ret < 0)
+@@ -115,3 +189,4 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
+ static int max17042_get_status(struct max17042_chip *chip, int *status)
+ {
++	union power_supply_propval val;
+ 	int ret, charge_full, charge_now;
+@@ -154,2 +229,11 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
++	/* Average current can stay positive after a thermal or manual stop. */
++	if (chip->therm &&
++	    !power_supply_get_property_from_supplier(chip->battery,
++						     POWER_SUPPLY_PROP_STATUS, &val) &&
++	    val.intval == POWER_SUPPLY_STATUS_NOT_CHARGING) {
++		*status = val.intval;
++		return 0;
++	}
++
+ 	/*
+ 	 * Even though we are supplied, we may still be discharging if the
+@@ -1146,2 +1230,6 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq,
++	ret = max17042_init_thermistor(chip);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot get pack thermistor\n");
++
+ 	dev_set_drvdata(dev, chip);
+ 	psy_cfg.drv_data = chip;

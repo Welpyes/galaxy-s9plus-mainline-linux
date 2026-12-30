@@ -732,18 +732,25 @@ MODULE_PARM_DESC(temp_batt, "battery temperature in tenths of a degree, as last 
 
 static void s9p_batt_update(void)
 {
-	static struct power_supply *bat;
+	struct power_supply *bat;
 	static ktime_t last;
 	union power_supply_propval v;
 	unsigned int lvl = s9p_batt_lvl, i;
+	int ret = -ENODEV;
 
 	if (last && ktime_ms_delta(ktime_get(), last) < BATT_PERIOD_MS)
 		return;
 	last = ktime_get();
-	if (!bat)
-		bat = power_supply_get_by_name("max170xx_battery");
-	if (!bat || power_supply_get_property(bat, POWER_SUPPLY_PROP_TEMP, &v))
+	bat = power_supply_get_by_name("max170xx_battery");
+	if (bat) {
+		ret = power_supply_get_property(bat, POWER_SUPPLY_PROP_TEMP, &v);
+		power_supply_put(bat);
+	}
+	if (ret) {
+		/* Retain any active thermal cap without advertising a stale sample. */
+		s9p_temp_batt = INT_MIN;
 		return;
+	}
 	s9p_temp_batt = v.intval;
 
 	for (i = ARRAY_SIZE(s9p_batt_levels) - 1; i > 0; i--)

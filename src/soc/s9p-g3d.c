@@ -334,7 +334,9 @@ void s9p_g3d_domain_unlock(bool powered)
 {
 	int ret;
 
-	g3d_domain_powered = powered;
+	WRITE_ONCE(g3d_domain_powered, powered);
+	if (powered)
+		s9p_mif_gpu_wake();
 	if (powered && g3d_con0 && g3d_rail_set) {
 		ret = s9p_g3d_apply();
 		if (ret)
@@ -393,7 +395,8 @@ MODULE_PARM_DESC(max_khz, "user ceiling on the G3D clock (kHz), rounded down to 
 
 unsigned int s9p_g3d_get_khz(void)
 {
-	return g3d_cur_khz;
+	/* Bandwidth demand only. The clock provider retains its resume rate. */
+	return READ_ONCE(g3d_domain_powered) ? READ_ONCE(g3d_cur_khz) : 0;
 }
 EXPORT_SYMBOL_GPL(s9p_g3d_get_khz);
 

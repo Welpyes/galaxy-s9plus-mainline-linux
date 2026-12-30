@@ -4,10 +4,11 @@
  *
  * Samsung's bootloader leaves DECON0 (0x16030000) scanning out the boot
  * framebuffer at 0xcc000000 through DSIM0, with the panel fully configured
- * and running. This driver adopts that pipeline unchanged and owns exactly
- * two things afterwards:
+ * and running. The STAR2 DSU transaction changes geometry at takeover and
+ * on KMS modesets. Unsupported routes retain the native bootloader setup.
+ * The driver owns exactly two things afterwards for each page flip:
  *
- *  1. the IDMA scanout base address of the live window, and
+ *  1. the IDMA scanout base address and pitch of the live window, and
  *  2. the update/trigger handshake that makes a new base address visible.
  *
  * The stock panel runs MIPI command mode with hardware (TE) trigger
@@ -27,7 +28,9 @@
  *
  * Everything else -- window geometry, format, size, channel map, DSC,
  * OUTFIFO, DSIM, panel, clocks, power -- is inherited from sboot and
- * never written. The trigger control register is only ever modified
+ * never written by the page flip path. Panel control is separate:
+ * s9p-panel.c sends DSIM commands and restarts the clock lane after sleep.
+ * The trigger control register is only ever modified
  * read-modify-write: uniLoader's proven unlock value 0x1281 sets bits
  * (12|9|7|0) that this generation's header does not fully name, so the
  * unknown bits must survive every write.
@@ -40,9 +43,11 @@
 #include <linux/aperture.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 
 #include <drm/clients/drm_client_setup.h>
+#include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_drv.h>
@@ -60,6 +65,17 @@
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 #include <linux/iopoll.h>
+
+#include "s9p-panel.h"
+#include "s9p-dsu.h"
+
+/* Preserve the existing built-in parameter paths after linking the panel
+ * and scanout code into one driver.
+ */
+#ifndef MODULE
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "s9p_decon."
+#endif
 
 #define DRIVER_NAME "exynos"
 
@@ -102,8 +118,8 @@
  * SRC/IMG_SIZE=0b9005a0 (2960x1440) and BASE=0xcc000000 in BOTH banks;
  * channels 1..5 -- including the one the window's CHMAP nibble (5) would
  * suggest -- are all zero. The CHMAP value is a DMA *type* (G0/G1/VG0/
- * VG1/VGF0/VGF1), not the hardware channel index; sboot bypassed that
- * mapping and wired the window straight to channel 0. The driver must
+ * VG1/VGF0/VGF1), not the hardware channel index; Samsung's helper.c
+ * maps G0 (channel 0) to CHMAP 5. The native handover must
  * therefore INHERIT the channel configuration untouched (programming
  * base=0 into the live channel kills the scanout) and only ever write
  * the base address for a flip. */
@@ -117,10 +133,12 @@
 
 /*
  * DSIM0 (0x16080000), the MIPI host the bootloader configured and left
- * running. The driver never reconfigures it; it only pushes single DCS
+ * running. The fallback driver never reconfigures it; it only pushes single DCS
  * short writes through the packet FIFO, which is what turns the panel's
  * emission off and on. Layout from the vendor register header
  * (dpu_9810/regs-dsim.h).
+ * This is the fallback path. A calibrated S9+ uses s9p-panel.c for all
+ * commands, including the long packets required for brightness and wake.
  */
 #define DSIM_PHYS			0x16080000
 #define DSIM_INTSRC			0x0050
@@ -155,6 +173,11 @@ static bool s9p_panel_dcs = true;
 module_param_named(panel_dcs, s9p_panel_dcs, bool, 0644);
 MODULE_PARM_DESC(panel_dcs, "send the panel DCS display off/on when blanking");
 
+bool s9p_panel_dcs_enabled(void)
+{
+	return READ_ONCE(s9p_panel_dcs);
+}
+
 /*
  * set_display_off alone stops the emission but leaves the panel controller,
  * its gate driver and its boost converter running -- perhaps 150 mW, and on
@@ -173,17 +196,27 @@ MODULE_PARM_DESC(panel_sleep, "also put the panel into sleep mode when blanking"
 #define PANEL_W				1440
 #define PANEL_H				2960
 
+/* The initial preference is independent of the active KMS mode. An explicit
+ * native-only build retains the bootloader handover for recovery.
+ */
+static unsigned int s9p_resolution = 720;
+module_param_named(resolution, s9p_resolution, uint, 0444);
+MODULE_PARM_DESC(resolution, "preferred width: 720 (default), 1080 or 1440 (native only)");
+
 struct s9p_decon {
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
 	struct drm_connector connector;
 	void __iomem *decon;
-	void __iomem *dpp;		/* DPU_DMA region 0x16070000; the IDMA
+	void __iomem *dma_regs;		/* DPU_DMA region 0x16070000; the IDMA
 					 * channel registers sit at
 					 * 0x16071000 + 0x1000 * channel */
 	unsigned int win;		/* the window sboot left scanning */
 	unsigned int chan;		/* DPU_DMA channel behind that window */
 	unsigned int width, height;
+	unsigned int preferred_width;	/* zero for native-only fallback */
+	struct s9p_dsu dsu;
+	bool restore_failed;
 	bool command_mode;		/* stock DT psr_mode=2: TE-driven */
 	bool hw_trigger;		/* stock DT trig_mode=0 */
 	bool enabled;
@@ -193,6 +226,7 @@ struct s9p_decon {
 	int irq_frame_start;
 	/* one all-black frame, for display-off (see s9p_decon_blank) */
 	void __iomem *dsim;		/* DSIM0, for DCS display off/on */
+	struct s9p_panel *panel;
 	void *black_cpu;
 	dma_addr_t black_dma;
 };
@@ -204,7 +238,7 @@ static void __iomem *s9p_chan_regs(const struct s9p_decon *priv,
 {
 	/* per the stock DT: dpp@0x16021000 carries three ranges, the IDMA
 	 * one starting at 0x16071000, one page per channel */
-	return priv->dpp + 0x1000 + 0x1000 * ch;
+	return priv->dma_regs + 0x1000 + 0x1000 * ch;
 }
 
 static const u32 s9p_formats[] = {
@@ -215,6 +249,9 @@ static const u32 s9p_formats[] = {
 
 static u32 s9p_shadow_mask(const struct s9p_decon *priv)
 {
+	/* DSU restarts DECON itself and must track the global update as well. */
+	if (priv->preferred_width)
+		return DECON_SHADOW_REQ_GLOBAL | DECON_SHADOW_REQ_WIN(priv->win);
 	/* the vendor pan path requests the window bit only
 	 * (decon_reg_update_req_window); the global bit is for GLOBAL_CONTROL
 	 * changes, which this driver never makes. */
@@ -257,10 +294,19 @@ static void s9p_hw_trigger_unmask(struct s9p_decon *priv)
 	writel_relaxed(v, priv->decon + DECON_HW_SW_TRIG_CONTROL);
 }
 
-static void s9p_decon_program_address(struct s9p_decon *priv, dma_addr_t addr)
+static void s9p_decon_program_address(struct s9p_decon *priv, dma_addr_t addr, u32 pitch)
 {
 	void __iomem *ch = s9p_chan_regs(priv, priv->chan);
 
+	if (priv->preferred_width) {
+		int ret = s9p_dsu_queue_frame(priv->drm.dev, priv->decon, ch,
+					     priv->win, addr, priv->height << 16 | pitch / 4);
+
+		if (ret)
+			dev_warn_ratelimited(priv->drm.dev,
+					     "%up frame submission failed: %d\n", priv->width, ret);
+		return;
+	}
 	/* packed XRGB8888: the vendor writes the primary Y/C pair only;
 	 * Y2/C2 are extra bitplanes of 10-bit formats, not ping-pong. */
 	writel_relaxed((u32)addr, ch + IDMA_IN_BASE_ADDR_Y);
@@ -279,7 +325,7 @@ static void s9p_decon_program_address(struct s9p_decon *priv, dma_addr_t addr)
 }
 
 /*
- * The fetch channel is left EXACTLY as sboot configured it (format, sizes,
+ * In native mode the fetch channel is left as sboot configured it (format, sizes,
  * alpha, the lot): it is the live pipeline feeding the panel, and the boot
  * framebuffer node describes the same layout we hand out (XRGB8888,
  * 1440*4 stride, 1440x2960). A flip only ever moves the base address.
@@ -354,7 +400,7 @@ static void s9p_decon_dcs(struct s9p_decon *priv, u8 command)
 {
 	u32 v;
 
-	if (!priv->dsim || !s9p_panel_dcs)
+	if (!priv->dsim || !s9p_panel_dcs_enabled())
 		return;
 	writel_relaxed(DSIM_INTSRC_PH_FIFO_EMPTY, priv->dsim + DSIM_INTSRC);
 	writel_relaxed(DSIM_PKTHDR_ID(MIPI_DCS_SHORT_WRITE) |
@@ -374,6 +420,11 @@ static void s9p_decon_dcs(struct s9p_decon *priv, u8 command)
  */
 static void s9p_panel_down(struct s9p_decon *priv)
 {
+	if (priv->panel) {
+		if (s9p_panel_dcs_enabled())
+			s9p_panel_disable(priv->panel, READ_ONCE(s9p_panel_sleep));
+		return;
+	}
 	s9p_decon_dcs(priv, MIPI_DCS_SET_DISPLAY_OFF);
 	if (!s9p_panel_sleep)
 		return;
@@ -385,6 +436,11 @@ static void s9p_panel_down(struct s9p_decon *priv)
 /* Panel up: the reverse, with the boost converter's settling time. */
 static void s9p_panel_up(struct s9p_decon *priv)
 {
+	if (priv->panel) {
+		if (s9p_panel_dcs_enabled())
+			s9p_panel_wake(priv->panel);
+		return;
+	}
 	if (s9p_panel_sleep) {
 		s9p_decon_dcs(priv, MIPI_DCS_EXIT_SLEEP_MODE);
 		msleep(PANEL_SLEEP_DELAY_MS);
@@ -410,10 +466,27 @@ static void s9p_decon_pipe_enable(struct drm_simple_display_pipe *pipe,
 	s9p_panel_up(priv);
 	obj = to_drm_gem_dma_obj(plane_state->fb->obj[0]);
 	s9p_wait_shadow_idle(priv);
-	s9p_decon_program_address(priv, obj->dma_addr);
+	s9p_decon_program_address(priv, obj->dma_addr, plane_state->fb->pitches[0]);
+	/* Start the new frame before turning emission back on. */
+	if (priv->panel && s9p_panel_dcs_enabled()) {
+		if (s9p_wait_shadow_idle(priv))
+			dev_warn_ratelimited(priv->drm.dev, "first panel frame did not latch\n");
+		s9p_panel_enable(priv->panel);
+	}
 	s9p_frame_start_irq_set(priv, true);
 	priv->enabled = true;
 	drm_crtc_vblank_on(&pipe->crtc);
+	/* Plane update runs before enable on a full modeset. Deliver its
+	 * completion only after the new primary has latched, never on black.
+	 */
+	if (crtc_state->event) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&priv->drm.event_lock, flags);
+		drm_crtc_send_vblank_event(&pipe->crtc, crtc_state->event);
+		crtc_state->event = NULL;
+		spin_unlock_irqrestore(&priv->drm.event_lock, flags);
+	}
 }
 
 
@@ -435,18 +508,30 @@ static void s9p_decon_blank(struct s9p_decon *priv)
 	struct drm_framebuffer *fb = priv->pipe.plane.state->fb;
 	struct drm_gem_dma_object *obj;
 
+	/* The console only needs DISPLAY OFF. Keep its live scanout and the
+	 * bootloader's DSC setup intact for the subsequent STAR recovery.
+	 */
+	if (!priv->preferred_width && priv->panel && s9p_panel_dcs_enabled() &&
+	    !READ_ONCE(s9p_panel_sleep)) {
+		s9p_panel_down(priv);
+		return;
+	}
+
 	if (!priv->black_dma)
 		return;
 	if (s9p_wait_shadow_idle(priv))
 		return;
-	s9p_decon_program_address(priv, priv->black_dma);
+	s9p_decon_program_address(priv, priv->black_dma, priv->width * 4);
 	/*
 	 * One frame has to leave for the panel to store it. The trigger is
 	 * TE-driven at 60 Hz; 50 ms covers a frame even if TE is late.
 	 */
 	msleep(50);
 	s9p_panel_down(priv);
-	if (fb) {
+	/* Park DSU on the permanent black frame. A later modeset from DPMS
+	 * off must never roll back to a framebuffer the client released.
+	 */
+	if (fb && !priv->preferred_width) {
 		/* leave the plane's own buffer as the programmed source again,
 		 * so a re-enable without a flip shows the client's content */
 		obj = to_drm_gem_dma_obj(fb->obj[0]);
@@ -468,7 +553,11 @@ static void s9p_decon_pipe_disable(struct drm_simple_display_pipe *pipe)
 	 * a vblank that will now never arrive.
 	 */
 	drm_crtc_vblank_off(&pipe->crtc);
-	s9p_decon_blank(priv);
+	/* The helper has swapped in the new state. An active-to-active
+	 * modeset already switched on black; keep the panel awake for enable.
+	 */
+	if (!priv->preferred_width || !pipe->crtc.state->active)
+		s9p_decon_blank(priv);
 	s9p_frame_start_irq_set(priv, false);
 	priv->enabled = false;
 }
@@ -487,7 +576,7 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 				"previous shadow update stuck, skipping flip\n");
 		} else {
 			obj = to_drm_gem_dma_obj(fb->obj[0]);
-			s9p_decon_program_address(priv, obj->dma_addr);
+			s9p_decon_program_address(priv, obj->dma_addr, fb->pitches[0]);
 			/*
 			 * The vendor's wait_update_done_and_mask half of the
 			 * handshake. The new base address only becomes the one
@@ -508,7 +597,7 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 		}
 	}
 
-	if (crtc->state->event) {
+	if (crtc->state->event && (priv->enabled || !crtc->state->active)) {
 		unsigned long flags;
 
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -522,7 +611,70 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 	}
 }
 
+/* CVT rounds 1080 down to 1072. Describe the exact command-mode surface
+ * with Samsung's porches; DSIM keeps its 900 MHz link. Use the same timings
+ * for connector probing and validation of userspace mode blobs.
+ */
+static void s9p_decon_fill_mode(struct drm_display_mode *mode,
+				const struct s9p_dsu_mode *profile)
+{
+	mode->hdisplay = profile->width;
+	mode->hsync_start = mode->hdisplay + 2;
+	mode->hsync_end = mode->hsync_start + 2;
+	mode->htotal = mode->hsync_end + 2;
+	mode->vdisplay = profile->height;
+	mode->vsync_start = mode->vdisplay + 15;
+	mode->vsync_end = mode->vsync_start + 1;
+	mode->vtotal = mode->vsync_end + 3;
+	mode->clock = DIV_ROUND_CLOSEST(mode->htotal * mode->vtotal * 60, 1000);
+}
+
+static enum drm_mode_status s9p_decon_mode_valid(struct drm_simple_display_pipe *pipe,
+						const struct drm_display_mode *mode)
+{
+	struct s9p_decon *priv = container_of(pipe, struct s9p_decon, pipe);
+	const struct s9p_dsu_mode *profile = s9p_dsu_find_mode(mode->hdisplay);
+	struct drm_display_mode expected = { };
+
+	if (!profile || (!priv->preferred_width && profile != &s9p_native_mode))
+		return MODE_BAD;
+	s9p_decon_fill_mode(&expected, profile);
+	if (mode->clock != expected.clock || !drm_mode_equal(mode, &expected))
+		return MODE_BAD;
+	return MODE_OK;
+}
+
+static int s9p_decon_pipe_check(struct drm_simple_display_pipe *pipe,
+			       struct drm_plane_state *state,
+			       struct drm_crtc_state *crtc_state)
+{
+	struct s9p_decon *priv = container_of(pipe, struct s9p_decon, pipe);
+	const struct drm_display_mode *mode = &crtc_state->mode;
+	struct drm_framebuffer *fb = state->fb;
+	struct drm_gem_dma_object *obj;
+
+	/* Check the proposed state, including TEST_ONLY, without changing the
+	 * live mode. DSU uses packed XRGB8888 pixels with no crop or offset.
+	 */
+	if (!fb)
+		return 0;
+	if (s9p_decon_mode_valid(pipe, mode) != MODE_OK ||
+	    fb->width != mode->hdisplay || fb->height != mode->vdisplay ||
+	    fb->offsets[0] || state->src_x || state->src_y ||
+	    fb->pitches[0] < fb->width * 4 || fb->pitches[0] % 4 ||
+	    fb->pitches[0] / 4 > 0xffff ||
+	    (!priv->preferred_width && fb->pitches[0] != PANEL_W * 4))
+		return -EINVAL;
+	obj = to_drm_gem_dma_obj(fb->obj[0]);
+	if (!obj->dma_addr || upper_32_bits(obj->dma_addr) ||
+	    upper_32_bits(obj->dma_addr + (fb->height - 1) * fb->pitches[0] + fb->width * 4 - 1))
+		return -EINVAL;
+	return 0;
+}
+
 static const struct drm_simple_display_pipe_funcs s9p_pipe_funcs = {
+	.mode_valid = s9p_decon_mode_valid,
+	.check = s9p_decon_pipe_check,
 	.enable = s9p_decon_pipe_enable,
 	.disable = s9p_decon_pipe_disable,
 	.update = s9p_decon_pipe_update,
@@ -534,23 +686,35 @@ static const struct drm_simple_display_pipe_funcs s9p_pipe_funcs = {
 
 static int s9p_decon_get_modes(struct drm_connector *connector)
 {
+	static const unsigned int widths[] = { 720, 1080, PANEL_W };
 	struct s9p_decon *priv = container_of(connector, struct s9p_decon,
 					      connector);
-	struct drm_display_mode *mode;
+	unsigned int preferred = priv->preferred_width ?: PANEL_W;
+	int count = 0;
+	size_t i;
 
-	mode = drm_cvt_mode(connector->dev, priv->width, priv->height, 60,
-			    false, false, false);
-	if (!mode)
-		return 0;
-	mode->type |= DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
-	drm_mode_set_name(mode);
-	drm_mode_probed_add(connector, mode);
+	for (i = 0; i < ARRAY_SIZE(widths); i++) {
+		struct drm_display_mode *mode;
+
+		if (!priv->preferred_width && widths[i] != PANEL_W)
+			continue;
+		mode = drm_mode_create(connector->dev);
+		if (!mode)
+			continue;
+		s9p_decon_fill_mode(mode, s9p_dsu_find_mode(widths[i]));
+		mode->type = DRM_MODE_TYPE_DRIVER;
+		if (widths[i] == preferred)
+			mode->type |= DRM_MODE_TYPE_PREFERRED;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+		count++;
+	}
 
 	/* 6.4 inch diagonal; userspace uses this for its scale factor. */
 	connector->display_info.width_mm = 68;
 	connector->display_info.height_mm = 140;
 
-	return 1;
+	return count;
 }
 
 static enum drm_connector_status
@@ -574,10 +738,116 @@ static const struct drm_connector_funcs s9p_conn_funcs = {
 
 /* ------------------------------------------------------------- drm device */
 
+static void s9p_decon_modeset_tail(struct work_struct *work)
+{
+	struct drm_atomic_state *state = container_of(work, struct drm_atomic_state,
+						      commit_work);
+
+	/* The preflight only reads our black buffer. Wait for the compositor's
+	 * render fence before pipe_enable submits the new primary buffer.
+	 */
+	drm_atomic_helper_wait_for_fences(state->dev, state, false);
+	drm_atomic_helper_wait_for_dependencies(state);
+	drm_atomic_helper_commit_tail(state);
+	drm_atomic_helper_commit_cleanup_done(state);
+	drm_atomic_state_put(state);
+}
+
+static int s9p_decon_atomic_commit(struct drm_device *drm, struct drm_atomic_state *state,
+				    bool nonblock)
+{
+	struct s9p_decon *priv = to_s9p_decon(drm);
+	struct drm_crtc *crtc = &priv->pipe.crtc;
+	struct drm_crtc_state *next = drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_crtc_state *old;
+	struct s9p_dsu_frame previous;
+	const struct s9p_dsu_mode *mode;
+	int ret;
+
+	if (priv->restore_failed)
+		return -EIO;
+	if (!next || !next->active || next->mode.hdisplay == priv->width)
+		return drm_atomic_helper_commit(drm, state, nonblock);
+
+	/* A simple-pipe enable callback cannot report a failed modeset. Split
+	 * the helper commit only for geometry changes, while the old buffer is
+	 * pinned and a failed DSU transaction can still abort the ioctl.
+	 */
+	mode = s9p_dsu_find_mode(next->mode.hdisplay);
+	if (!priv->preferred_width || !mode || !s9p_panel_dcs_enabled() ||
+	    !drm_atomic_crtc_needs_modeset(next))
+		return -EIO;
+	old = drm_atomic_get_old_crtc_state(state, crtc);
+	if (nonblock && old->commit &&
+	    (!completion_done(&old->commit->hw_done) || !completion_done(&old->commit->flip_done)))
+		return -EBUSY;
+	ret = drm_atomic_helper_setup_commit(state, nonblock);
+	if (ret)
+		return ret;
+	ret = drm_atomic_helper_prepare_planes(drm, state);
+	if (ret)
+		return ret;
+	if (!nonblock) {
+		ret = drm_atomic_helper_wait_for_fences(drm, state, true);
+		if (ret)
+			goto unprepare;
+	}
+
+	/* This device has one CRTC, one primary plane and one connector. Its
+	 * modeset lock excludes new commits; drain the previous worker before
+	 * touching its scanout. A disabled CRTC must be parked on black.
+	 */
+	if (drm_crtc_commit_wait(old->commit)) {
+		ret = -EIO;
+		goto unprepare;
+	}
+	previous.mode = s9p_dsu_find_mode(priv->width);
+	if (old->active) {
+		struct drm_framebuffer *fb = priv->pipe.plane.state->fb;
+
+		previous.address = to_drm_gem_dma_obj(fb->obj[0])->dma_addr;
+		previous.pitch = fb->pitches[0];
+	} else {
+		previous.address = priv->black_dma;
+		previous.pitch = priv->width * 4;
+		s9p_panel_up(priv);
+	}
+	ret = s9p_panel_switch_mode(priv->panel, &priv->dsu, &previous, mode, priv->black_dma);
+	if (ret <= 0) {
+		priv->restore_failed = ret < 0;
+		if (!old->active && !priv->restore_failed)
+			s9p_panel_down(priv);
+		ret = -EIO;
+		goto unprepare;
+	}
+
+	/* The previous commit has completed. No interruptible waits or other
+	 * fallible operations remain between successful DSU and state swap.
+	 */
+	ret = drm_atomic_helper_swap_state(state, false);
+	if (WARN_ON(ret)) {
+		priv->restore_failed = true;
+		goto unprepare;
+	}
+	priv->width = mode->width;
+	priv->height = mode->height;
+	drm_atomic_state_get(state);
+	INIT_WORK(&state->commit_work, s9p_decon_modeset_tail);
+	if (nonblock)
+		queue_work(system_dfl_wq, &state->commit_work);
+	else
+		s9p_decon_modeset_tail(&state->commit_work);
+	return 0;
+
+unprepare:
+	drm_atomic_helper_unprepare_planes(drm, state);
+	return ret;
+}
+
 static const struct drm_mode_config_funcs s9p_mode_funcs = {
 	.fb_create = drm_gem_fb_create,
 	.atomic_check = drm_atomic_helper_check,
-	.atomic_commit = drm_atomic_helper_commit,
+	.atomic_commit = s9p_decon_atomic_commit,
 };
 
 DEFINE_DRM_GEM_FOPS(s9p_fops);
@@ -595,6 +865,42 @@ static const struct drm_driver s9p_drm_driver = {
 
 /* ---------------------------------------------------------------- probe */
 
+static int s9p_decon_select_mode(struct platform_device *pdev, struct s9p_decon *priv)
+{
+	const struct s9p_dsu_mode *mode = s9p_dsu_find_mode(s9p_resolution);
+	struct s9p_dsu *dsu = &priv->dsu;
+	int ret;
+
+	if (s9p_resolution == PANEL_W)
+		return 0;
+	if (!mode || priv->chan != 0 || !s9p_panel_supports_dsu(priv->panel)) {
+		dev_warn(&pdev->dev, "unsupported width %u, panel or route; retaining native mode\n",
+			 s9p_resolution);
+		return 0;
+	}
+	/* Resource 2 is only G0's preprocessor. The DMA range at resource 1
+	 * does not include it. Older device trees can still run native mode.
+	 */
+	dsu->dev = &pdev->dev;
+	dsu->decon = priv->decon;
+	dsu->dsim = priv->dsim;
+	dsu->idma = s9p_chan_regs(priv, priv->chan);
+	dsu->win = priv->win;
+	dsu->dpp = devm_platform_ioremap_resource(pdev, 2);
+	if (IS_ERR(dsu->dpp)) {
+		dev_warn(&pdev->dev, "G0 DPP unavailable: %ld; retaining native mode\n",
+			 PTR_ERR(dsu->dpp));
+		return 0;
+	}
+	ret = s9p_panel_switch_mode(priv->panel, dsu, NULL, mode, priv->black_dma);
+	if (ret <= 0)
+		return ret;
+	priv->width = mode->width;
+	priv->height = mode->height;
+	priv->preferred_width = mode->width;
+	return 0;
+}
+
 static int s9p_decon_probe(struct platform_device *pdev)
 {
 	struct s9p_decon *priv;
@@ -611,9 +917,9 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	priv->decon = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(priv->decon))
 		return PTR_ERR(priv->decon);
-	priv->dpp = devm_platform_ioremap_resource(pdev, 1);
-	if (IS_ERR(priv->dpp))
-		return PTR_ERR(priv->dpp);
+	priv->dma_regs = devm_platform_ioremap_resource(pdev, 1);
+	if (IS_ERR(priv->dma_regs))
+		return PTR_ERR(priv->dma_regs);
 
 	/*
 	 * Identify the live window by geometry -- NEVER by reading DPP
@@ -754,10 +1060,10 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	 */
 	priv->dsim = devm_ioremap(&pdev->dev, DSIM_PHYS, 0x100);
 
-	priv->black_cpu = dma_alloc_wc(&pdev->dev, PANEL_W * PANEL_H * 4,
+	priv->black_cpu = dma_alloc_wc(&pdev->dev, S9P_BLACK_BYTES,
 				       &priv->black_dma, GFP_KERNEL);
 	if (priv->black_cpu)
-		memset(priv->black_cpu, 0, PANEL_W * PANEL_H * 4);
+		memset(priv->black_cpu, 0, S9P_BLACK_BYTES);
 	else
 		dev_warn(&pdev->dev, "no black frame: display-off keeps the last image\n");
 
@@ -765,10 +1071,6 @@ static int s9p_decon_probe(struct platform_device *pdev)
 					    PANEL_W * PANEL_H * 4, DRIVER_NAME);
 
 	drm_mode_config_init(drm);
-	drm->mode_config.min_width = priv->width;
-	drm->mode_config.max_width = priv->width;
-	drm->mode_config.min_height = priv->height;
-	drm->mode_config.max_height = priv->height;
 	drm->mode_config.funcs = &s9p_mode_funcs;
 
 	ret = drm_connector_init(drm, &priv->connector, &s9p_conn_funcs,
@@ -788,6 +1090,25 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	ret = drm_vblank_init(drm, 1);
 	if (ret)
 		goto err_config;
+
+	if (priv->dsim && s9p_panel_dcs_enabled() &&
+	    of_machine_is_compatible("samsung,star2lte")) {
+		priv->panel = s9p_panel_create(&pdev->dev, priv->dsim);
+		if (IS_ERR(priv->panel)) {
+			dev_warn(&pdev->dev,
+				 "STAR2 panel setup failed: %ld; retaining bootloader brightness\n",
+				 PTR_ERR(priv->panel));
+			priv->panel = NULL;
+		}
+	}
+
+	ret = s9p_decon_select_mode(pdev, priv);
+	if (ret)
+		goto err_config;
+	drm->mode_config.min_width = priv->preferred_width ? 720 : PANEL_W;
+	drm->mode_config.max_width = PANEL_W;
+	drm->mode_config.min_height = priv->preferred_width ? 1480 : PANEL_H;
+	drm->mode_config.max_height = PANEL_H;
 
 	ret = drm_dev_register(drm, 0);
 	if (ret)

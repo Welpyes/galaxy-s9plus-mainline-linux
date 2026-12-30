@@ -116,6 +116,9 @@
 #define S9P_HSP_TUNE_VAL	(HSP_TUNE_TXVREF(0xd) | HSP_TUNE_TXRISE(1) | \
 				 HSP_TUNE_TXRES(3) | HSP_TUNE_TXPREEMPA(3) | \
 				 HSP_TUNE_SQRX(4) | HSP_TUNE_COMPDIS(3))
+#define S9P_HSP_TUNE_HOST	(HSP_TUNE_TXVREF(7) | HSP_TUNE_TXRISE(1) | \
+				 HSP_TUNE_TXRES(1) | HSP_TUNE_TXPREEMPA(3) | \
+				 HSP_TUNE_SQRX(6) | HSP_TUNE_COMPDIS(7))
 
 static bool s9p_phy_tune = true;
 module_param_named(tune, s9p_phy_tune, bool, 0444);
@@ -359,9 +362,34 @@ static int s9p_usbphy_power_off(struct phy *phy)
 	return 0;
 }
 
+/* DWC3 calls this after its asynchronous core reset. Use the host column
+ * of Samsung's hs_tune and restore the forced-valid inputs for ACM.
+ */
+static int s9p_usbphy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+{
+	struct s9p_usbphy *p = phy_get_drvdata(phy);
+	u32 valid = UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID;
+	u32 pulls = UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN;
+	u32 ext = HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT;
+	bool host = mode == PHY_MODE_USB_HOST;
+
+	if (!host && mode != PHY_MODE_USB_DEVICE)
+		return 0;
+	rmw(p->regs + USBCON_UTMI, valid | pulls, host ? pulls : valid);
+	rmw(p->regs + USBCON_HSP, ext, host ? 0 : ext);
+	if (s9p_phy_tune)
+		rmw(p->regs + USBCON_HSP_TUNE, S9P_HSP_TUNE_MASK,
+		    host ? S9P_HSP_TUNE_HOST : S9P_HSP_TUNE_VAL);
+	dev_info(p->dev, "USB PHY %s: utmi=%08x hsp=%08x\n",
+		 host ? "host" : "device", readl(p->regs + USBCON_UTMI),
+		 readl(p->regs + USBCON_HSP));
+	return 0;
+}
+
 static const struct phy_ops s9p_usbphy_ops = {
 	.init		= s9p_usbphy_init,
 	.exit		= s9p_usbphy_exit,
+	.set_mode	= s9p_usbphy_set_mode,
 	.power_on	= s9p_usbphy_power_on,
 	.power_off	= s9p_usbphy_power_off,
 	.owner		= THIS_MODULE,
