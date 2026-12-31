@@ -43,7 +43,7 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 | USB-C DisplayPort | ❌ | No external display output, including HDMI through a dock. |
 | USB host | ✅ | [USB keyboards](#usb-keyboard) work at `tty1` through an OTG adapter. Reconnecting the PC restores USB serial. |
 | USB-C dock | 🟡 | The tested dock has a USB 2.0 hub. **Leave the dock’s charging input disconnected.** Simultaneous charging and host mode are unsupported. |
-| USB 3.0 | ❓ | [Build #3](docs/arch-linux-7.3.md#build-3-usb-30-test) enables SuperSpeed in both roles. Physical link speed remains unverified. |
+| USB 3.0 | ❓ | [Build #3](docs/arch-linux-7.3.md#build-3-usb-30-test) booted on the phone, which reported USB 2.0 (`high-speed`). SuperSpeed negotiation remains unverified. |
 | USB storage and Ethernet | ❓ | Drivers are built in. Physical drives and Ethernet adapters remain untested on Arch. |
 | USB device mode | ✅ | USB serial login at 115200 8N1. The image provides no USB network interface or SSH server. |
 | HDMI audio | ❌ | The console image has no DisplayPort audio path. |

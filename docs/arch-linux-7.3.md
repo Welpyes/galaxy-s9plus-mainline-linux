@@ -94,6 +94,12 @@ at `7073837` enables SuperSpeed for USB serial and OTG. It keeps the charging
 limits from build `#2`. All 22 rebuilt external modules matched the installed
 7.3.11 set byte for byte. The Type-C switch is built into the kernel.
 
+The phone booted build `#3` and reported `high-speed` from
+`/sys/class/udc/10c00000.usb/current_speed`. This confirms a USB 2.0 link
+at 480 Mbps. SuperSpeed would report `super-speed` at 5 Gbps. The reported
+result does not identify whether the cable, host port or PHY prevented
+SuperSpeed negotiation.
+
 Keep the [build #2 BOOT-only ZIP](#build-2-usb-charging-test) available in
 recovery. Verify the test ZIP before copying it to the phone.
 
@@ -142,4 +148,5 @@ The DTB and simulated register checks covered lane reversal, replug, power
 cycling, PLL failure, dock debounce, charging limits and AICL recovery.
 Simulated Bash and mksh TWRP installs verified the wrapped BOOT readback
 and preserved USERDATA. The kernel and uniLoader warnings listed for build
-`#1` remain. Physical link speed and hotplug still need phone tests.
+`#1` remain. The phone reported USB 2.0 speed; SuperSpeed and repeated
+hotplug still need phone tests.
