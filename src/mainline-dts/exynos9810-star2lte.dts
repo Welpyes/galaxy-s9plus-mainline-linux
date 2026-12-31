@@ -648,6 +648,7 @@
 		phy-names = "usb2-phy";
 		dr_mode = "otg";
 		usb-role-switch;
+		usb-psy-name = "s9p-usb";
 		role-switch-default-mode = "peripheral";
 		maximum-speed = "high-speed";
 		snps,dis_u2_susphy_quirk;

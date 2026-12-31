@@ -32,12 +32,15 @@ assert cells('/regulator-adc', 'regulator-min-microvolt') == [1800000]
 assert cells(gauge, 'io-channels') == cells(adc, 'phandle') + [4]
 assert cells(gauge, 'maxim,cold-temp') == [0]
 assert cells(gauge, 'maxim,over-heat-temp') == [450]
+assert subprocess.check_output(['fdtget', '-ts', dtb, '/soc@0/usb@10c00000', 'usb-psy-name'],
+                               text=True).strip() == 's9p-usb'
 table = cells(gauge, 'temperature-lookup-table')
 assert table[::2] == list(range(-20000, 90001, 5000))
 assert table[1::2] == [3678, 3578, 3463, 3309, 3127, 2937, 2723, 2492, 2263, 2042,
                       1787, 1575, 1384, 1189, 1054, 903, 764, 667, 551, 483, 415, 336, 275]
 
 charger = 'drivers/power/supply/max77705_charger.c'
+muic = 'drivers/soc/samsung/s9p-max77705-muic.c'
 code = r'''
 #include <assert.h>
 #include <errno.h>
@@ -65,6 +68,8 @@ struct s9p_charger { struct max77705_charger_data chg; bool blocked; };
 static int supply, mode_error;
 static unsigned int regs[4];
 #define min(a,b) ((a) < (b) ? (a) : (b))
+#define BIT(n) (1U << (n))
+#define GENMASK(h,l) ((BIT((h) + 1) - 1) & ~(BIT(l) - 1))
 #define clamp_val(x,l,h) ((x) < (int)(l) ? (int)(l) : min(x,(int)(h)))
 #define regmap_field_write(i,value) (regs[i] = value, 0)
 #define max77705_get_online(map, out) (supply < 0 ? -EIO : (*(out) = supply, 0))
@@ -78,6 +83,9 @@ static int regmap_update_bits_check(int map, int reg, unsigned mask, unsigned va
 }
 '''
 code += 'static u32 table[] = {' + ','.join(map(str, table)) + '};\n'
+muic_source = (linux / muic).read_text()
+code += muic_source[muic_source.index('#define REG_BC_STATUS'):muic_source.index('#define REG_PD_STATUS0')]
+code += function(muic, 'static int muic_input_budget(')
 code += function('include/linux/fixp-arith.h', 'static inline int fixp_linear_interpolate(')
 code += function('drivers/power/supply/max17042_battery.c', 'static int max17042_read_thermistor(')
 code += function(charger, 'static int max77705_set_integer(')
@@ -87,6 +95,28 @@ code += function(charger, 'static int s9p_charge_apply(')
 code += r'''
 int main(void)
 {
+    /* Phone trace: powered OTG dock, detach, then a configured high-speed PC. */
+    assert(!muic_input_budget(0x81, 0x4a, 0, 500000));
+    assert(!muic_input_budget(0x80, 0, 0, 500000));
+    assert(!muic_input_budget(0x81, 0x91, 8, 0));
+    assert(muic_input_budget(0x81, 0x91, 8, 100000) == 100000);
+    assert(muic_input_budget(0x81, 0x91, 8, 500000) == 500000);
+    assert(muic_input_budget(0x81, 0x51, 8, 900000) == 500000);
+    assert(muic_input_budget(0x81, 0x91, 8, 2000) == 2000);
+    assert(muic_input_budget(0x80, 0xb1, 0, 0) == 900000);
+    assert(muic_input_budget(0x80, 0x61, 0, 0) == 900000);
+    for (int bc = 0x82; bc <= 0x83; bc++) {
+        assert(muic_input_budget(bc, 0x91, 0, 0) == 900000);
+        assert(!muic_input_budget(bc | 4, 0x91, 0, 0));
+    }
+    for (int cc = -1; cc < 256; cc++) {
+        assert(!muic_input_budget(-1, cc, 0, 500000));
+        assert(!muic_input_budget(3, cc, 0, 500000));
+        for (int fault = 0; fault < 64; fault++)
+            if ((fault & 0x36) || (cc & 7) != 1 || cc < 0x40 || cc >= 0xc0)
+                assert(!muic_input_budget(0x83, cc, fault, 500000));
+        assert(!muic_input_budget(0x83, cc, -EIO, 500000));
+    }
     struct max17042_chip chip = { table, sizeof(table) / sizeof(*table), true };
     int temp, prev = 901;
     for (raw = 0; raw < 4096; raw++) {
