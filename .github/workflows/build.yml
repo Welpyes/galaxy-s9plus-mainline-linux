@@ -108,6 +108,7 @@ jobs:
           PY
           dtb="$out/exynos9810-star2lte.dtb"
           python3 scripts/ci/test-power.py "$dtb"
+          python3 scripts/ci/test-usb3.py "$dtb"
           test "$(fdtget -tx "$dtb" /soc@0/decon@16030000 reg)" = '16030000 10000 16070000 7000 16021000 1000'
           usb=/soc@0/usb@10c00000
           muic=/soc@0/i2c@14360000/muic@25
