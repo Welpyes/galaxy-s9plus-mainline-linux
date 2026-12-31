@@ -31,6 +31,7 @@
 #include <linux/power/max77705_charger.h>
 #include <linux/power_supply.h>
 #include <linux/usb/role.h>
+#include <linux/usb/typec_mux.h>
 #include <linux/workqueue.h>
 
 #define REG_UIC_HW_REV		0x00
@@ -99,6 +100,8 @@ struct s9p_muic {
 	struct i2c_client *client;
 	struct delayed_work work;
 	struct usb_role_switch *sw;
+	struct typec_switch *lanes;
+	enum typec_orientation orientation;
 	struct power_supply *usb;
 	int draw_ua;
 	bool host;
@@ -369,6 +372,41 @@ static bool muic_confirm_source(struct s9p_muic *m, int pin)
 	return true;
 }
 
+/* A passive adapter can present a CC pin before the MCU confirms source
+ * mode. Only the existing boost and confirmation path can authorize host.
+ * Ignore VCONN and Rp changes so they never reset an established link.
+ */
+static enum typec_orientation muic_orientation(int cc, int bc, bool host)
+{
+	if (cc < 0 || bc < 0 ||
+	    !!(cc & CC_STATUS0_CC1) == !!(cc & CC_STATUS0_CC2))
+		return TYPEC_ORIENTATION_NONE;
+	if (!host && (!(bc & BC_STATUS_VBUSDET) ||
+		      (cc & CC_STATUS0_STAT) != CCSTAT_SINK))
+		return TYPEC_ORIENTATION_NONE;
+	return cc & CC_STATUS0_CC2 ? TYPEC_ORIENTATION_REVERSE : TYPEC_ORIENTATION_NORMAL;
+}
+
+static void muic_route_lanes(struct s9p_muic *m, int cc, int bc, bool host)
+{
+	enum typec_orientation next = muic_orientation(cc, bc, host);
+	int ret;
+
+	if (!m->lanes || m->orientation == next)
+		return;
+	if (next != TYPEC_ORIENTATION_NONE) {
+		int status = muic_read(m, REG_CC_STATUS1);
+
+		if (status < 0 || (status & CC_STATUS1_FAULTS))
+			next = TYPEC_ORIENTATION_NONE;
+	}
+	ret = typec_switch_set(m->lanes, next);
+	if (ret)
+		dev_warn_ratelimited(&m->client->dev, "USB orientation failed: %d\n", ret);
+	else
+		m->orientation = next;
+}
+
 static void muic_update_role(struct s9p_muic *m, int cc, int bc)
 {
 	struct device *dev = &m->client->dev;
@@ -377,8 +415,11 @@ static void muic_update_role(struct s9p_muic *m, int cc, int bc)
 	enum usb_role role = host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
 	int ret, voltage, cc1;
 
-	if (host == m->host && host == m->boost)
+	/* Both an empty port and a PC use the default peripheral role. */
+	if (host == m->host && host == m->boost) {
+		muic_route_lanes(m, cc, bc, host);
 		return;
+	}
 	if (m->boost && !m->host) {
 		muic_vbus(m, false);
 		return;
@@ -422,8 +463,11 @@ static void muic_update_role(struct s9p_muic *m, int cc, int bc)
 	} else if (m->boost && muic_vbus(m, false)) {
 		return;
 	}
+	/* Select the lanes before DWC3 starts the new role. */
+	muic_route_lanes(m, cc, bc, host);
 	ret = usb_role_switch_set_role(m->sw, role);
 	if (ret) {
+		muic_route_lanes(m, 0, 0, false);
 		dev_err_ratelimited(dev, "USB role %s failed: %d\n", usb_role_string(role), ret);
 		if (host)
 			muic_vbus(m, false);
@@ -487,6 +531,14 @@ static void muic_poll(struct work_struct *work)
 		schedule_delayed_work(&m->work, msecs_to_jiffies(interval));
 }
 
+static void muic_put_lanes(void *data)
+{
+	struct s9p_muic *m = data;
+
+	muic_route_lanes(m, 0, 0, false);
+	typec_switch_put(m->lanes);
+}
+
 static int s9p_muic_probe(struct i2c_client *client)
 {
 	static char *consumers[] = { "max77705-charger" };
@@ -496,13 +548,20 @@ static int s9p_muic_probe(struct i2c_client *client)
 	};
 	struct s9p_muic *m;
 	u8 manual = 0;
-	int hw, fw, bc;
+	int hw, fw, bc, ret;
 
 	m = devm_kzalloc(&client->dev, sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return -ENOMEM;
 	m->client = client;
 	i2c_set_clientdata(client, m);
+
+	m->lanes = typec_switch_get(&client->dev);
+	if (IS_ERR(m->lanes))
+		return dev_err_probe(&client->dev, PTR_ERR(m->lanes), "USB orientation switch\n");
+	ret = devm_add_action_or_reset(&client->dev, muic_put_lanes, m);
+	if (ret)
+		return ret;
 
 	hw = muic_read(m, REG_UIC_HW_REV);
 	fw = muic_read(m, REG_UIC_FW_REV);
@@ -525,6 +584,8 @@ static int s9p_muic_probe(struct i2c_client *client)
 	m->last_cc = -1;
 	bc = muic_read(m, REG_BC_STATUS);
 	m->last_bc = bc < 0 ? 0 : bc;
+	/* A PC may already be attached when we reconnect D+/D- at boot. */
+	muic_route_lanes(m, muic_read(m, REG_CC_STATUS0), bc, false);
 
 	if (s9p_muic_path >= 0) {
 		muic_set_path(m, s9p_muic_path);
@@ -552,6 +613,7 @@ static void s9p_muic_shutdown(struct i2c_client *client)
 	cancel_delayed_work_sync(&m->work);
 	if (m->boost)
 		muic_vbus(m, false);
+	muic_route_lanes(m, 0, 0, false);
 }
 
 static void s9p_muic_remove(struct i2c_client *client)

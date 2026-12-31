@@ -628,12 +628,20 @@
 	 * USB 2.0 PHY. TWRP's kernel powers the PHY down on reboot, so unlike
 	 * the UFS clocks it cannot be inherited. The driver replays the vendor
 	 * CAL sequence for this exact PHY revision (0x300/0x400) and releases
-	 * both PMU isolation bits (0x72c USB2, 0x704 USB3/DP). USB 2.0 only;
-	 * the SuperSpeed PMA stays powered down.
+	 * both PMU isolation bits (0x72c USB2, 0x704 USB3/DP). Until the
+	 * MAX77705 reports a valid orientation the port uses USB 2.0 only
+	 * and the SuperSpeed PMA stays powered down.
 	 */
 	usbdrd_phy: phy@11100000 {
 		compatible = "samsung,exynos9810-usbdrd-phy";
-		reg = <0x11100000 0x200>;
+		reg = <0x11100000 0x200>,
+		      <0x110a0000 0x1000>,
+		      <0x110b0000 0x800>;
+		reg-names = "phy", "pma", "pcs";
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_orientation>;
+		orientation-gpios = <&gpg0 4 GPIO_ACTIVE_LOW>;
+		orientation-switch;
 		clocks = <&usb_ref_clk>, <&hsi2c_clk_stub>;
 		clock-names = "ref", "phy";
 		samsung,pmu-syscon = <&pmu_system_controller>;
@@ -644,13 +652,13 @@
 		compatible = "snps,dwc3";
 		reg = <0x10c00000 0x10000>;
 		interrupts = <GIC_SPI 244 IRQ_TYPE_LEVEL_HIGH>;
-		phys = <&usbdrd_phy 0>;
-		phy-names = "usb2-phy";
+		phys = <&usbdrd_phy 0>, <&usbdrd_phy 1>;
+		phy-names = "usb2-phy", "usb3-phy";
 		dr_mode = "otg";
 		usb-role-switch;
 		usb-psy-name = "s9p-usb";
 		role-switch-default-mode = "peripheral";
-		maximum-speed = "high-speed";
+		maximum-speed = "super-speed";
 		snps,dis_u2_susphy_quirk;
 		snps,dis_u3_susphy_quirk;
 		snps,dis-u2-freeclk-exists-quirk;
@@ -776,6 +784,7 @@
 		muic@25 {
 			compatible = "samsung,s9p-max77705-muic";
 			reg = <0x25>;
+			orientation-switch = <&usbdrd_phy>;
 			power-supplies = <&max77705_charger>;
 
 			port {
@@ -1046,6 +1055,12 @@
 
 /* I2C pin groups, straight from the stock device tree (function 2, no pull). */
 &pinctrl_peric0 {
+	usb_orientation: usb-orientation-pins {
+		samsung,pins = "gpg0-4";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+	};
+
 	hsi2c10_bus: hsi2c10-bus-pins {
 		samsung,pins = "gpp1-4", "gpp1-5";
 		samsung,pin-function = <2>;
