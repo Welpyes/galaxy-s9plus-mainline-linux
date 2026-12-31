@@ -66,6 +66,9 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 
 ### First Linux 7.3.11 test
 
+See the [build #1 checks and installer checksum](docs/arch-linux-7.3.md)
+for the first test image. Locally rebuilt images will have different checksums.
+
 Back up BOOT and USERDATA off the phone. Keep the working 7.1 installer
 available in recovery. Install `boot-s9plus-7.3.11-full-ERASES-USERDATA.zip`
 as described [below](#standalone-twrp-zip-installers). This installs matching
