@@ -140,6 +140,11 @@ jobs:
           sudo systemctl restart systemd-binfmt.service
           grep -q '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
 
+      - name: Boot the star2lte Image and load exFAT and ALSA core on QEMU virt
+        run: |
+          out=$(ls -d dist/m73-* | tail -1)
+          bash scripts/ci/test-kernel-boot.sh "$out/Image" dist/arch-modules
+
       - name: Check the incremental Arch driver packages
         run: |
           export PKGDEST="$RUNNER_TEMP/star2lte-packages"

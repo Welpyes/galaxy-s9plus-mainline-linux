@@ -591,10 +591,15 @@ bash scripts/ci/test-green-screen.sh
 bash scripts/ci/test-arch-audio.sh
 python3 scripts/ci/test-keyboard-transfer.py
 python3 scripts/ci/test-twrp-zip.py
+bash scripts/ci/test-kernel-boot.sh "$out/Image" "${ARCH_MODULES:-dist/arch-modules}"
 ```
 
 The display simulation exercises the driver's mode switches and rollback.
 See [Optional live TTY test](#optional-live-tty-test) for physical validation.
+`test-kernel-boot.sh` boots the actual kernel from the BOOT build on QEMU
+`virt` with a temporary `/init` and the virtual machine's device tree. It
+checks SMP, the kernel release and loading exFAT and the ALSA core modules.
+It skips uniLoader, the phone's UFS handover and all physical hardware.
 For the Arch VM test, use the same `WORK` and `IMAGE_PASSWORD` as the build.
 The VM needs a writable working directory. After a root build, give your
 user ownership of the top-level work directory only:
