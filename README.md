@@ -22,7 +22,7 @@ credits and Ubuntu-specific instructions.
 
 This table covers the default **Arch Linux ARM console image** on `star2lte`.
 It reflects phone tests on Linux 7.1, including kernel `#19` for display
-switching. **Linux 7.3.11 still needs phone testing.** The new USERDATA
+switching. Linux 7.3.11 build `#1` also booted on the phone. The new USERDATA
 build includes [internal audio and microSD](#audio-and-microsd).
 The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built into USERDATA.
 
@@ -50,7 +50,7 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 | Headphone jack | ✅ | CS47L93 playback tested on PCM 0. Check the selected output before playback. |
 | Microphones | ❓ | Two internal PDM microphones on PCM 0. No headset microphone. |
 | Battery telemetry | ✅ | The fuel gauge reports charge, voltage and current. The pack thermistor supplies [temperature readings](#power-build-checks). |
-| Charging | 🟡 | MAX77705 USB charging works. Temperature cutoffs have been tested in simulation only. |
+| Charging | 🟡 | USB input sometimes stayed at 100 mA on build `#1`. [Automatic recovery](docs/04-drivers.md#arch-usb-input-recovery) and thermal cutoffs have passed simulation only. |
 | Vibration | ❌ | The haptic driver is absent. |
 | Notification LED | ❌ | No charging or battery status light. |
 | Buttons | ✅ | Power, volume and Bixby buttons work. Bixby maps to `KEY_CAMERA`. The console has no lock screen or power menu. |
@@ -384,10 +384,11 @@ run these commands on the phone:
 ```bash
 uname -a
 cat /sys/bus/platform/devices/14230000.adc/iio:device*/in_voltage4_raw
-cat /sys/class/power_supply/max170xx_battery/{temp,status,health}
-cat /sys/class/power_supply/max77705-charger/{online,status,charge_behaviour}
+cat /sys/class/power_supply/max170xx_battery/{temp,status,health,current_avg}
+cat /sys/class/power_supply/max77705-charger/{online,status,charge_behaviour,input_current_limit}
+cat /sys/class/power_supply/s9p-usb/{input_current_limit,current_max}
 cat /sys/module/s9p_mif/parameters/{cur_khz,why,faulted}
-dmesg | grep -Ei 'thermistor|conversion timed out|charge protection|s9p-mif'
+dmesg | grep -Ei 'thermistor|conversion timed out|charge protection|s9p-mif|AICL|USB input'
 ```
 
 Battery `temp` uses tenths of a degree Celsius. ADC codes 2042, 1575 and 1189
@@ -396,6 +397,10 @@ The CPU die temperatures use whole degrees and can be considerably higher.
 If the pack feels unusually hot, the temperature looks implausible or the
 driver reports a protection failure, unplug the charger and stop testing.
 Do not force charging or deliberately heat the battery.
+
+On the [build #2 BOOT update](docs/arch-linux-7.3.md#build-2-usb-charging-test),
+check the USB current allowance and actual input limit again after reconnecting
+the PC. A negative `current_avg` means the battery supplies part of the load.
 
 At idle, look for memory at `421000` kHz with `gpu 0` and `faulted` set to
 `N`. A short task can raise the clock. `cur_khz` is the last rate the

@@ -73,6 +73,9 @@ file is where the last minute is.
 
 ## Restarts into TWRP after some days on the charger
 
+This section applies to legacy Ubuntu images. For the Arch console, follow
+[Arch USB input recovery](04-drivers.md#arch-usb-input-recovery) instead.
+
 Images up to 2026-12-12 limited the charger input to 500 mA (2.5 W) with any
 supply. A phone used as a server (Wi-Fi, containers) draws slightly more, so
 the battery went from 100 % to 0 in about a week while plugged in, the phone

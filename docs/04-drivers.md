@@ -452,7 +452,8 @@ sample, external power and no OTG boost. It retries missing measurements
 and PMIC errors after one second. The `CHG` gate in `CNFG_00` is separate
 from the user's `CHG_EN` setting in `CNFG_09`. `auto` permits charging
 when both gates allow it. Starting OTG clears `CHG` in the boost write.
-The monitor never raises current limits. A PMIC write failure can prevent a
+The monitor checks [USB input recovery](#arch-usb-input-recovery) after
+applying the temperature gate. A PMIC write failure can prevent a
 requested stop; treat a `cannot apply charge protection` log as a fault.
 
 The built-in `s9p-mif` governor waits 30 seconds before requesting the
@@ -469,7 +470,33 @@ The Arch build leaves deep CPU idle, idle voltage reductions and forced
 power-off of other domains disabled. The [older desktop measurements](05-performance.md#6-idle-power----measured-at-the-battery)
 cover different settings. The Arch build still needs battery-only readings.
 
-## Charger input limit -- device/base/usr/local/sbin/s9p-charger
+## Arch USB input recovery
+
+Arch uses the kernel for this policy. On a standard USB 2.0 PC port, DWC3
+reports the gadget's current allowance in `s9p-usb/input_current_limit`.
+The MAX77705 USB-C controller checks VBUS, sink role, CC pin, fault flags
+and supply type. `s9p-usb/current_max` gives the resulting budget in µA:
+
+- A configured PC port permits up to 500 mA, limited by the USB configuration.
+- A BC1.2 charging port or a Type-C source advertising at least 1.5 A permits
+  up to 900 mA under this policy. The kernel leaves battery current and
+  voltage settings unchanged.
+- Missing or invalid detection blocks increases. The lowest programmable
+  input limit is 100 mA, including when USB requests less during suspend.
+
+`max77705-charger/input_current_limit` reads the programmed limit. A write
+sets an additional ceiling for this boot. Reductions take effect immediately.
+The monitor waits at least 10 seconds after a budget change and raises the
+limit by at most 50 mA per five-second check. The charger must have valid
+input voltage and battery status, both charging gates open and OTG off.
+Automatic input current limiting (AICL) still cuts the limit in 25 mA steps.
+An active AICL interrupt delays recovery by 20 seconds. Repeated trips double
+the wait up to five minutes. A changed target resets that backoff.
+
+## Legacy Ubuntu charger service -- device/base/usr/local/sbin/s9p-charger
+
+The following service belongs to the older Ubuntu image. Leave it disabled
+on Arch so it cannot change the battery current or override a user ceiling.
 
 A service of the image reads what the MAX77705's USB-C controller detected
 and sets the input limit and the battery's charge current:
