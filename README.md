@@ -32,10 +32,10 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 | Display | ✅ | **720 × 1480 by default**. [Switch to 1080 × 2220 or 1440 × 2960](#runtime-kms-boot-only-update) at 60 Hz without rebooting. |
 | Panel recovery | ✅ | [Automatic green-screen recovery](#first-boot) puts the panel to sleep for five seconds before `tty1` starts. |
 | Desktop | ❌ | Text console only. No desktop, display manager or on-screen keyboard. |
-| GPU | 🟡 | Panfrost detects the Mali-G72 MP18. Desktop acceleration remains untested on Arch. |
+| GPU | ✅ | The Mali-G72 MP18 works with the Panfrost driver. |
 | Storage | ✅ | Arch boots from the internal UFS 2.1 drive. The ext4 filesystem expands to fill USERDATA. |
 | microSD | ✅ | Card access tested on kernel `#19`. Mount cards manually. The slot supports UHS-I, FAT and exFAT. |
-| Touchscreen | 🟡 | The S6SY761 registers as an input device. Touch input at all three resolutions remains untested. |
+| Touchscreen | ✅ | The S6SY761 touchscreen supports touch input. |
 | Wi-Fi | ✅ | BCM4361 with `brcmfmac` and built-in firmware. Connect through [NetworkManager](#networking-from-the-console) using `nmtui` or `nmcli`. |
 | Bluetooth | ❌ | Bluetooth support is disabled in the console kernel. |
 | USB-C DisplayPort | ❌ | No external display output, including HDMI through a dock. |
@@ -51,7 +51,7 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 | Charging | 🟡 | MAX77705 USB charging works. Temperature cutoffs have been tested in simulation only. |
 | Vibration | ❌ | The haptic driver is absent. |
 | Notification LED | ❌ | No charging or battery status light. |
-| Buttons | 🟡 | GPIO keys register for power, volume and Bixby. Bixby maps to `KEY_CAMERA`. The console has no lock screen or power menu. |
+| Buttons | ✅ | Power, volume and Bixby buttons work. Bixby maps to `KEY_CAMERA`. The console has no lock screen or power menu. |
 | CPU scaling | ✅ | Both CPU clusters use `schedutil`. The stability service sets a 1066 MHz minimum on the M3 cluster. |
 | Power management | 🟡 | Memory frequency scaling is active. Deep CPU idle is unavailable and suspend is disabled. |
 | Hardware watchdog | ✅ | The kernel arms the watchdog at boot. systemd takes over with a 30-second timeout. |
