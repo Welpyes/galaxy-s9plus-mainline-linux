@@ -38,7 +38,7 @@ echo "--- MAX77705 charger with charge_behaviour ---"
 # rebase. Guarded: only replace when the tree's file still matches the pinned
 # upstream reference, otherwise leave it alone so a rebase cannot be patched
 # with stale code silently.
-ref="$PROJ/src/reference/max77705_charger.c"     # torvalds/linux v7.1, unmodified
+ref="$PROJ/src/reference/max77705_charger.c"     # unchanged from v7.1 through v7.3.11
 if ! cmp -s "$ref" "$SRC/drivers/power/supply/max77705_charger.c"; then
 	if cmp -s "$PROJ/src/soc/max77705_charger.c" "$SRC/drivers/power/supply/max77705_charger.c"; then
 		: # already installed by us
