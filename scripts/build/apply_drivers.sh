@@ -45,6 +45,9 @@ if ! cmp -s "$ref" "$SRC/drivers/power/supply/max77705_charger.c"; then
 	elif [[ $(sha256sum "$SRC/drivers/power/supply/max77705_charger.c" | cut -d' ' -f1) == \
 		671bf7101d885880146eeccc7f10b9c432c1260642ee547fb7d98764a2fe95d9 ]]; then
 		: # cached charge_behaviour driver from the dock build
+	elif [[ $(sha256sum "$SRC/drivers/power/supply/max77705_charger.c" | cut -d' ' -f1) == \
+		5a989affc7241a5ae568b8740f6297831e7cab19d046e51fc7e1a7157f82a411 ]]; then
+		: # cached STAR2 thermal monitor before USB input recovery
 	else
 		echo "MAX77705 upstream driver drifted from the pinned reference —"
 		echo "update src/soc/max77705_charger.c before building."
