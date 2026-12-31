@@ -16,12 +16,19 @@ defines where it does, and every value can be overridden:
 
 ```
 BUILD=/mnt/build                    the build directory (any directory on Linux)
-  $BUILD/src/mainline               the mainline 7.1 tree
+  $BUILD/src/mainline               Linux stable v7.3.11
   $BUILD/out                        initramfs staging, busybox, empty ramdisk
   $BUILD/rootfs/noble               the staged Ubuntu rootfs
 BUILD_IMG=                          only under WSL: an ext4 loop image mounted at
                                     $BUILD (default /mnt/e/s9plus-build.img there)
 ```
+
+The Arch branch pins the stable tag and its commit in `scripts/build/env.sh`.
+Keep a 7.1 build intact by using a fresh `BUILD` for every command, including
+setup, wrapping and module builds. Pass it through `sudo` explicitly, for
+example `sudo BUILD=/mnt/build-73 scripts/build/fetch_mainline.sh`. Choose
+a fresh `ARCH_MODULES` path for the module and USERDATA builders too.
+The fetch script refuses a mismatched tree and never resets it.
 
 On a plain Linux host `BUILD` is an ordinary directory and `BUILD_IMG` stays
 empty. Under WSL the project sits on a 9p/DrvFs mount, which is unusably slow
@@ -62,7 +69,8 @@ WLAN=1 GADGET=configfs`, the boot command line with the watchdog armed, no
 Tux logo, no plymouth. It calls `build71.sh` and prints `BUILD EXIT 0` when
 the image is ready.
 
-Output lands in `dist/m71-<UTC timestamp>/`:
+Output lands in `dist/m73-<UTC timestamp>/`. The legacy `build71.sh` filename
+and `BUILD71_OK` output marker remain for callers that parse the build log:
 
 | File | |
 |---|---|
@@ -75,7 +83,7 @@ Output lands in `dist/m71-<UTC timestamp>/`:
 | `port-sources/` | the generated sources archived with the build |
 | `SHA256SUMS` | |
 
-Build logs go to `build-logs/build71-<stamp>.log`.
+Build logs go to `build-logs/build-v7.3.11-<stamp>.log`.
 
 ## build71.sh in detail
 
@@ -155,7 +163,7 @@ written to the framebuffer ever reaches the panel.
 ```bash
 # from an existing build71 output
 TWRP_IMG=/path/to/twrp-3.3.1-0-star2lte.img \
-    scripts/build/pack_uniloader.sh dist/m71-<stamp> <image-name>.img
+    scripts/build/pack_uniloader.sh dist/m73-<stamp> <image-name>.img
 # or build and pack in one go
 TWRP_IMG=/path/to/twrp-3.3.1-0-star2lte.img \
     scripts/build/build71_ubuntu.sh <image-name>.img GPU=1 GADGET=configfs
