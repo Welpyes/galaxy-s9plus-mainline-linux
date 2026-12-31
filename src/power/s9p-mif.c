@@ -38,12 +38,12 @@
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/kernel_stat.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/reboot.h>
 #include <linux/soc/samsung/s9p-acpm.h>
-#include <linux/tick.h>
 #include <linux/workqueue.h>
 
 #define MBOX_PHYS	0x14100000
