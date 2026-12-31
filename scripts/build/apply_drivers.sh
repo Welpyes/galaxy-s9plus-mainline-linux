@@ -21,7 +21,7 @@ sed -i 's/\r$//' "$SRC/drivers/soc/samsung/s9p-clkgate.c" \
 	"$SRC/drivers/soc/samsung/s9p-g3d-pd.c" \
 	"$SRC/drivers/soc/samsung/s9p-max77705-muic.c"
 
-echo "--- USB 2.0 PHY (vendor CAL sequence for PHY revision 0x300) ---"
+echo "--- USB 2.0 and SuperSpeed PHY (CAL revisions 0x300 and 0x400) ---"
 install -m644 "$PROJ/src/usb/phy-exynos9810-usbdrd.c" "$SRC/drivers/phy/samsung/" || exit 1
 sed -i 's/\r$//' "$SRC/drivers/phy/samsung/phy-exynos9810-usbdrd.c"
 
