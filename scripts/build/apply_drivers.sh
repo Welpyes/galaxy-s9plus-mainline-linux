@@ -5,6 +5,7 @@ set -uo pipefail
 PROJ=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 . "$PROJ/scripts/build/env.sh"
 SRC="${1:-$BUILD/src/mainline}"
+check_kernel_base "$SRC" || exit 1
 
 echo "--- UFS (Exynos 9810) ---"
 install -m644 "$PROJ/src/ufs/ufs-exynos9810.c" "$PROJ/src/ufs/ufs-cal-9810.c" \

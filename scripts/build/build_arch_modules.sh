@@ -7,6 +7,7 @@ PROJ=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 . "$PROJ/scripts/build/env.sh"
 mount_build
 SRC=$(realpath "$BUILD/src/mainline")
+check_kernel_base "$SRC"
 DEST=$(realpath -m "${ARCH_MODULES:-$PROJ/dist/arch-modules}")
 [[ ! -e $DEST ]] || { echo "Choose an unused ARCH_MODULES directory: $DEST" >&2; exit 1; }
 [[ -s $SRC/out/vmlinux.symvers ]] || { echo 'Run build_stable.sh first' >&2; exit 1; }

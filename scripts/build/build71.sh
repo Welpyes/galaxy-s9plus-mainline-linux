@@ -1,17 +1,18 @@
 #!/bin/bash
-# End-to-end build of the mainline 7.1 kernel for the Galaxy S9+ (star2lte):
+# End-to-end build of the Linux stable kernel for the Galaxy S9+ (star2lte):
 # device tree, config, initramfs, Image, Samsung boot image. One WSL round trip.
 set -uo pipefail
 PROJ=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 mount_build || exit 1
 SRC="$BUILD/src/mainline"
+check_kernel_base "$SRC" || exit 1
 DIST="${DIST:-$PROJ/dist}"
 cd "$SRC" || exit 1
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$PROJ/build-logs"
-LOG="$PROJ/build-logs/build71-$STAMP.log"
+LOG="$PROJ/build-logs/build-$kernel_tag-$STAMP.log"
 
 echo "=== device tree ==="
 cp "$PROJ/src/mainline-dts/exynos9810-star2lte.dts" arch/arm64/boot/dts/exynos/
@@ -466,7 +467,7 @@ echo "=== boot image ==="
 if [ ! -f "$BUILD/out/empty-ramdisk.cpio.gz" ]; then
 	printf "" | cpio -o -H newc 2>/dev/null | gzip -9 > "$BUILD/out/empty-ramdisk.cpio.gz"
 fi
-OUT="$DIST/m71-$STAMP"
+OUT="$DIST/m73-$STAMP"
 mkdir -p "$OUT"
 # sboot wants the DTBH table dtbTool-exynos produces, not a bare blob.
 # mkdtbh.py and mkboot.py write the same bytes as dtbTool-exynos and

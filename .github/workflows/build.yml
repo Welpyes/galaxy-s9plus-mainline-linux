@@ -65,12 +65,12 @@ jobs:
           curl -fsSL -e https://dl.twrp.me/star2lte/twrp-3.3.1-0-star2lte.img.html \
             -o /tmp/twrp.img https://dl.twrp.me/star2lte/twrp-3.3.1-0-star2lte.img
           echo "5b5d2290940203316024a94581107ffad17670bb2f596fd27ef483d3d2685994  /tmp/twrp.img" | sha256sum -c -
-          out=$(ls -d dist/m71-* | tail -1)
+          out=$(ls -d dist/m73-* | tail -1)
           sudo -E TWRP_IMG=/tmp/twrp.img scripts/build/pack_uniloader.sh "$out" boot-s9plus.img
 
       - name: Check the images
         run: |
-          out=$(ls -d dist/m71-* | tail -1)
+          out=$(ls -d dist/m73-* | tail -1)
           python3 - "$out/boot.img" dist/uniloader/boot-s9plus.img <<'PY'
           import struct, sys, zlib
           from pathlib import Path

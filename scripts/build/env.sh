@@ -11,6 +11,17 @@
 #            no image. Under WSL it defaults to /mnt/e/s9plus-build.img when
 #            that drive exists, which is the reference setup.
 BUILD=${BUILD:-/mnt/build}
+# The port modifies a specific upstream tree in place. Reject an old BUILD
+# before copying any files into it, even when fetch_mainline.sh was skipped.
+kernel_tag=v7.3.11
+kernel_commit=5e357b17c0c27529e0b1b9f1cf9abac3050b4d6f
+check_kernel_base() {
+	if [[ $(git -C "$1" rev-parse --verify HEAD) != "$kernel_commit" ]]; then
+		echo "Expected Linux $kernel_tag ($kernel_commit) in $1. Use a fresh BUILD and run fetch_mainline.sh." >&2
+		return 1
+	fi
+}
+
 if [ -z "${BUILD_IMG+set}" ]; then
 	BUILD_IMG=
 	if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && [ -d /mnt/e ]; then
