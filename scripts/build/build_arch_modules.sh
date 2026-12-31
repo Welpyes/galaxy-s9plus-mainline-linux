@@ -12,6 +12,7 @@ DEST=$(realpath -m "${ARCH_MODULES:-$PROJ/dist/arch-modules}")
 [[ ! -e $DEST ]] || { echo "Choose an unused ARCH_MODULES directory: $DEST" >&2; exit 1; }
 [[ -s $SRC/out/vmlinux.symvers ]] || { echo 'Run build_stable.sh first' >&2; exit 1; }
 KREL=$(cat "$SRC/out/include/config/kernel.release")
+[[ $KREL == "${kernel_tag#v}-star2lte-tty"* ]] || { echo "Rebuild BOOT for Linux $kernel_tag first" >&2; exit 1; }
 export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 work=$(mktemp -d "$(realpath "$BUILD")/arch-modules.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT

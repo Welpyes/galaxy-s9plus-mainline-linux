@@ -9,6 +9,7 @@ if (( EUID != 0 )); then
         bash "$REPO/image/build-image.sh" --private-userns
 fi
 . "$REPO/image/common/lib.sh"  # log, die and make_ext4
+. "$REPO/scripts/build/env.sh"  # pinned kernel tag
 WORK=${WORK:-$REPO/.build}
 OUT=${OUT:-$REPO/dist/image}
 modules=${ARCH_MODULES:-$REPO/dist/arch-modules}
@@ -17,6 +18,7 @@ modules=${ARCH_MODULES:-$REPO/dist/arch-modules}
 releases=("$modules"/*-star2lte-tty*)
 [[ ${#releases[@]} == 1 && -d ${releases[0]} ]] || die 'expected one star2lte TTY module release'
 krel=${releases[0]##*/}
+[[ $krel == "${kernel_tag#v}-star2lte-tty"* ]] || die "expected modules for Linux $kernel_tag, found $krel"
 mirror=${ARCH_ARM_MIRROR:-https://de3.mirror.archlinuxarm.org}
 archive=ArchLinuxARM-aarch64-latest.tar.gz
 signer=68B3537F39A313B3E574D06777193F152BDBE6A6
