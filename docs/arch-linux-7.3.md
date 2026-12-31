@@ -53,7 +53,7 @@ After a dock-to-PC switch on build `#1`, the configured USB port allowed
 The battery averaged −373 mA at 39.6–39.8 °C. The interrupt count showed
 prior AICL activity, but the log did not identify the initial voltage drop.
 
-For an existing build `#1` installation, use only the BOOT update below.
+To keep an existing build `#1` installation, use the BOOT-only update below.
 Back up BOOT first. Wait for `INSTALL VERIFIED`, then reboot System manually.
 To roll back, use `boot-s9plus-7.3.11-boot-only.zip` from build `#1`.
 
@@ -72,3 +72,17 @@ adapter back to the PC. On a stable, configured 500 mA port, look for
 `500000` in both `s9p-usb/current_max` and `max77705-charger/input_current_limit`.
 Repeated AICL events can extend recovery. A busy phone can still discharge
 on a PC port. Keep the first test supervised.
+
+### Build 2 full installer
+
+**This ZIP erases USERDATA, including internal storage.** It pairs the same
+build `#2` BOOT with the clean Arch USERDATA image from build `#1`. Use
+microSD, USB storage or ADB sideload. Follow the [full installation
+instructions](../README.md#standalone-twrp-zip-installers) and preserve VENDOR.
+
+```text
+586c0e928d6e45ba3b7748e3183239a3fcfab324ebf8dc6ba42d76febb4f6bfd  boot-s9plus-7.3.11-charge2-full-ERASES-USERDATA.zip
+```
+
+A simulated mksh TWRP install verified both partition readbacks against
+the source images and wrote BOOT last.
