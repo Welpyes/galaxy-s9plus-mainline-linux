@@ -3,7 +3,10 @@
 These local AArch64 packages are for the Exynos Galaxy S9+ (`star2lte`).
 They leave BOOT, RECOVERY and your installed system in place. No TWRP step
 is needed. If you already flashed the full **audio + microSD** image, both
-drivers are present as untracked files. Skip the packages on that image.
+drivers are present as untracked files. Skip the three driver packages on that image.
+
+If you use PipeWire, the separate [WirePlumber playback rule](arch-pipewire.md)
+works on both installations. ALSA-only systems can skip it.
 
 ## Check the kernel
 

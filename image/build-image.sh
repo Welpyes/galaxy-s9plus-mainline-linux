@@ -80,7 +80,7 @@ mv "$R/tmp/ldconfig" "$R/usr/bin/ldconfig"
 arm ldconfig
 rm -rf "$R/tmp/nohooks" "$R"/usr/lib/modules/* "$R"/boot/initramfs-*.img
 
-log 'Update Arch Linux ARM and install networking, ALSA and console tools'
+log 'Update Arch Linux ARM and install networking, ALSA, PipeWire and console tools'
 # Leave all mounts behind when the package transaction exits, even on failure.
 mkdir -p "$WORK/packages"
 unshare --mount --pid --fork --mount-proc="$R/proc" bash "$REPO/image/arch-packages.sh" \
@@ -111,6 +111,9 @@ hash=$(printf '%s\n' "$IMAGE_PASSWORD" | openssl passwd -6 -stdin)
 unset IMAGE_PASSWORD
 printf 'root:%s\nalarm:!\n' "$hash" | arm chpasswd -e
 unset hash
+# USB serial logins have no local seat for logind's sound device ACLs.
+# Keep the stock account locked until the owner sets its password.
+arm usermod -aG audio alarm
 rm -f "$R/etc/shadow-" "$R/tmp/qemu-aarch64-static" "$R"/dev/{null,zero,random,urandom}
 echo s9plus > "$R/etc/hostname"
 echo LANG=C.UTF-8 > "$R/etc/locale.conf"
@@ -129,6 +132,14 @@ for f in etc/systemd/{logind.conf.d/10-s9plus.conf,system.conf.d/s9p-watchdog.co
 done
 cp -a --no-preserve=ownership "$REPO/device/arch/." "$R/"
 cp -a --no-preserve=ownership "$REPO/extras/microsd/files/." "$R/"
+# Arch's PipeWire sockets exclude root. Keep direct ALSA for its console
+# without overriding pipewire-alsa for the regular user's speaker-test.
+mv "$R/etc/asound.conf" "$R/root/.asoundrc"
+install -Dm644 -t "$R/etc/wireplumber/wireplumber.conf.d" \
+    "$REPO/scripts/build/51-star2lte-pipewire.conf"
+for unit in sockets.target.wants/{pipewire,pipewire-pulse}.socket pipewire.service.wants/wireplumber.service; do
+    [[ -L $R/etc/systemd/user/$unit ]] || die "missing user service link: $unit"
+done
 ucm=usr/share/alsa/ucm2/conf.d/s9p-audio
 install -Dm644 -t "$R/$ucm" "$REPO/extras/audio/files/$ucm/"*.conf
 # Only s9p-audio sets the initial gains and routes. Both the sound.target
@@ -146,7 +157,7 @@ units disable NetworkManager-wait-online.service
 units set-default multi-user.target
 [[ -x $R/usr/local/sbin/s9p-green-screen && -x $R/usr/bin/agetty && ! -e $R/usr/bin/sshd ]]
 for cmd in NetworkManager nmcli nmtui wpa_supplicant iw rfkill lsusb nano less htop tmux \
-           aplay arecord amixer alsaucm lsblk; do
+           aplay arecord amixer alsaucm lsblk pipewire pipewire-pulse wireplumber wpctl pw-play pw-top speaker-test; do
     [[ -x $R/usr/bin/$cmd ]] || die "missing target command: $cmd"
 done
 compgen -G "$R/usr/lib/NetworkManager/*/libnm-device-plugin-wifi.so" >/dev/null || die 'missing Wi-Fi plugin'

@@ -21,8 +21,8 @@ credits and Ubuntu-specific instructions.
 
 This table covers the default **Arch Linux ARM console image** on `star2lte`.
 It reflects phone tests across Arch builds, including kernel `#19` for display
-switching. The new USERDATA build includes [internal audio and microSD](#audio-and-microsd)
-from this port. Both still need testing on Arch hardware.
+switching. The new USERDATA build includes [internal audio and microSD](#audio-and-microsd).
+The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built into USERDATA.
 
 ✅ Working on the phone · 🟡 Partial or still under test ·
 ❌ Unavailable in this image · ❓ Untested
@@ -34,7 +34,7 @@ from this port. Both still need testing on Arch hardware.
 | Desktop | ❌ | Text console only. No desktop, display manager or on-screen keyboard. |
 | GPU | 🟡 | Panfrost detects the Mali-G72 MP18. Desktop acceleration remains untested on Arch. |
 | Storage | ✅ | Arch boots from the internal UFS 2.1 drive. The ext4 filesystem expands to fill USERDATA. |
-| microSD | ❓ | DWMMC2 board driver, card detection, UHS-I, FAT and exFAT. Mount cards manually. |
+| microSD | ✅ | Card access tested on kernel `#19`. Mount cards manually. The slot supports UHS-I, FAT and exFAT. |
 | Touchscreen | 🟡 | The S6SY761 registers as an input device. Touch input at all three resolutions remains untested. |
 | Wi-Fi | ✅ | BCM4361 with `brcmfmac` and built-in firmware. Connect through [NetworkManager](#networking-from-the-console) using `nmtui` or `nmcli`. |
 | Bluetooth | ❌ | Bluetooth support is disabled in the console kernel. |
@@ -44,8 +44,8 @@ from this port. Both still need testing on Arch hardware.
 | USB storage and Ethernet | ❓ | Drivers are built in. Physical drives and Ethernet adapters remain untested on Arch. |
 | USB device mode | ✅ | USB serial login at 115200 8N1. The image provides no USB network interface or SSH server. |
 | HDMI audio | ❌ | The console image has no DisplayPort audio path. |
-| Speaker | ❓ | Stereo MAX98512 amplifiers with limited gain. Internal audio needs Samsung ABOX firmware. |
-| Headphone jack | ❓ | CS47L93 playback on PCM 0. Manual selection only. |
+| Speaker | ✅ | Stereo playback tested with the [S9+ timing rule](docs/arch-pipewire.md). Keep gain low. |
+| Headphone jack | ✅ | CS47L93 playback tested on PCM 0. Check the selected output before playback. |
 | Microphones | ❓ | Two internal PDM microphones on PCM 0. No headset microphone. |
 | Battery telemetry | ✅ | The fuel gauge reports charge, voltage and current. The pack thermistor supplies [temperature readings](#power-build-checks). |
 | Charging | 🟡 | MAX77705 USB charging works. Temperature cutoffs have been tested in simulation only. |
@@ -302,6 +302,12 @@ Flashing BOOT alone cannot add them to an older installation. The full ZIP
 
 ### Internal audio
 
+The full image includes PipeWire, WirePlumber and the [playback timing fix](docs/arch-pipewire.md).
+Arch runs PipeWire for regular users. After changing the root password, run
+`passwd alarm` as root to set a private password for the existing locked
+account. Log out and log in as `alarm` to use `pw-play` and `speaker-test`.
+The account belongs to `audio` for access over USB serial. No desktop is needed.
+
 On first boot, `s9p-audio.service` reads the phone's own **VENDOR** partition
 on internal UFS as read-only ext4 with journal replay disabled. It copies only
 the [ABOX firmware](docs/09-audio.md#firmware-and-memory) into `/usr/lib/firmware`.
@@ -309,6 +315,9 @@ No firmware is downloaded. If the stock partition or the required
 `calliope_sram.bin` and `calliope_dram.bin` are missing, audio skips startup.
 You can supply the files from your own stock firmware in `/usr/lib/firmware`
 and start `s9p-audio.service`. Leave ABOX loaded once it starts.
+
+For a direct ALSA test, log in as root with other audio clients stopped.
+Only root uses the direct ALSA defaults in `/root/.asoundrc`.
 
 ```bash
 journalctl -b -u s9p-audio --no-pager
@@ -320,8 +329,8 @@ aplay /run/mic.wav                  # speakers, the default output
 rm /run/mic.wav
 ```
 
-Speak while recording. Check both channels on playback. **Plugging in headphones
-does not mute the speakers**: choose `plughw:S9,0` explicitly. The headset mic
+Speak while recording. Check both channels on playback. For direct ALSA,
+choose `plughw:S9,0` explicitly for headphones. The headset mic
 is unsupported. Start with headphones off your ears. Use `alsamixer -c S9` for
 volume. Keep speaker gain low: Samsung's DSM protection is unavailable. The
 driver limits analog gain to +9 dB and starts at +3 dB. Boot sets digital
@@ -529,7 +538,9 @@ and extra applications. It performs a full upgrade with signed packages cached
 in `$WORK/packages`. The image keeps `base`, `archlinuxarm-keyring` and `nano`,
 plus `networkmanager` (including `nmcli` and `nmtui`), `wpa_supplicant`, `iw`,
 `usbutils`, `bash-completion`, `less`, `htop`, `tmux`, `alsa-utils`,
-`alsa-ucm-conf` and dependencies.
+`alsa-ucm-conf`, `pipewire`, `pipewire-audio`, `pipewire-alsa`, `pipewire-pulse`,
+`wireplumber` and dependencies. The builder copies the S9+ rule directly
+into `/etc/wireplumber/wireplumber.conf.d/`.
 Set `ARCH_ARM_MIRROR` to another HTTPS mirror if needed. To refresh the base
 archive, remove both the archive and its `.sig` before rebuilding.
 
@@ -578,7 +589,7 @@ unset IMAGE_PASSWORD
 
 The VM test needs Python 3 and `qemu-system-aarch64`. It boots an enlarged,
 disposable copy with the generic Arch kernel and checks login, filesystem
-growth, systemd, ALSA tools, module dependencies, NetworkManager, DHCP,
+growth, systemd, ALSA tools, PipeWire playback to a virtual output, module dependencies, NetworkManager, DHCP,
 simulated Wi-Fi and typing on `tty1` with an emulated USB keyboard.
 QEMU cannot validate the phone's bootloader, audio hardware, microSD slot,
 BCM4361 radio, Type-C controller, USB gadget or panel. See

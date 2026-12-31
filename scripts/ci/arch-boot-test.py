@@ -85,6 +85,26 @@ def test_login(vm, password, monitor):
              b"modprobe -S \"$k\" --show-depends \"$m\" || exit 1; done) && echo MODULES_''OK || echo MODULES_''FAILED")
         if expect(b'MODULES_OK', b'MODULES_FAILED') != b'MODULES_OK':
             fail('Arch audio or microSD image checks failed')
+        # Arch excludes root from the user audio sockets. Use a disposable
+        # user manager and a virtual sink without unlocking the alarm login.
+        send(b"test -s /root/.asoundrc && test ! -e /etc/asound.conf && "
+             b"test -s /etc/wireplumber/wireplumber.conf.d/51-star2lte-pipewire.conf && "
+             b"pacman -Q pipewire pipewire-audio pipewire-alsa pipewire-pulse wireplumber && "
+             b"grep -q '^alarm:!' /etc/shadow && id -nG alarm | grep -qw audio && "
+             b"uid=$(id -u alarm) && systemctl start user@$uid.service && "
+             b"runuser -u alarm -- env XDG_RUNTIME_DIR=/run/user/$uid HOME=/home/alarm "
+             b"bash -ec 'cd; aplay -L | grep -q \"currently PipeWire\"; "
+             b"systemctl --user is-active --quiet pipewire.socket; "
+             b"systemctl --user is-active --quiet pipewire-pulse.socket; "
+             b"pw-cli create-node adapter \"{ factory.name=support.null-audio-sink node.name=s9p-test "
+             b"media.class=Audio/Sink audio.position=[ FL FR ] object.linger=true }\"; "
+             b"for i in {1..40}; do wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | grep -q s9p-test && break; sleep .5; done; "
+             b"wpctl inspect @DEFAULT_AUDIO_SINK@ | grep s9p-test; systemctl --user is-active --quiet wireplumber; "
+             b"timeout 25 pw-play /usr/share/sounds/alsa/Front_Left.wav; "
+             b"timeout 25 speaker-test -D default -c 2 -r 48000 -t wav -l 1 -s 1' && "
+             b"systemctl stop user@$uid.service && echo PIPEWIRE_''OK || echo PIPEWIRE_''FAILED")
+        if expect(b'PIPEWIRE_OK', b'PIPEWIRE_FAILED') != b'PIPEWIRE_OK':
+            fail('Arch PipeWire user playback failed')
         # Restricted SLIRP offers a DHCP lease without an IPv4 gateway or IPv4 DNS.
         # Supply a documentation address to exercise resolver configuration.
         send(b"tar -xf /dev/vdb -C /run && for m in " + ' '.join(NET_MODULES).encode() +

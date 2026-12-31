@@ -49,4 +49,4 @@ for attempt in 1 2 3; do
 done
 target pacman -Su --needed "${options[@]}" \
     networkmanager wpa_supplicant iw usbutils bash-completion less htop tmux nano \
-    alsa-utils alsa-ucm-conf
+    alsa-utils alsa-ucm-conf pipewire pipewire-audio wireplumber pipewire-alsa pipewire-pulse

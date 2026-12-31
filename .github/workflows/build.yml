@@ -191,6 +191,7 @@ jobs:
           test ! -e /mnt/r/etc/pacman.d/gnupg/.s9p-initialized
           test -L /mnt/r/etc/systemd/system/multi-user.target.wants/NetworkManager.service
           test -x /mnt/r/usr/bin/nmtui
+          sudo cmp "$GITHUB_WORKSPACE/scripts/build/51-star2lte-pipewire.conf" /mnt/r/etc/wireplumber/wireplumber.conf.d/51-star2lte-pipewire.conf
           sudo grep -q '^alarm:!' /mnt/r/etc/shadow
           sudo umount /mnt/r
 
