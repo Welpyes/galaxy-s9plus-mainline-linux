@@ -67,6 +67,8 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 
 Already running the Arch 7.3.11 charging build? Use the [build #3 BOOT-only
 USB 3.0 test](docs/arch-linux-7.3.md#build-3-usb-30-test) to keep your files.
+The [build #3 full installer](docs/arch-linux-7.3.md#build-3-full-installer)
+also includes a fresh Arch USERDATA image and **erases internal storage**.
 
 ### First Linux 7.3.11 test
 

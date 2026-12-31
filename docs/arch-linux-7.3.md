@@ -150,3 +150,31 @@ Simulated Bash and mksh TWRP installs verified the wrapped BOOT readback
 and preserved USERDATA. The kernel and uniLoader warnings listed for build
 `#1` remain. The phone reported USB 2.0 speed; SuperSpeed and repeated
 hotplug still need phone tests.
+
+### Build 3 full installer
+
+**This ZIP erases USERDATA, including internal storage.** It uses the same
+build `#3` BOOT and the clean Arch USERDATA image from build `#1`. The 22
+audio and microSD modules already matched build `#3` byte for byte. The
+installer keeps VENDOR intact. This package retains the reported USB 2.0
+behavior; it adds no further changes to the SuperSpeed driver.
+
+```bash
+(cd dist/twrp && sha256sum -c boot-s9plus-7.3.11-usb3-full-ERASES-USERDATA.zip.sha256)
+```
+
+```text
+e84d8e69b24a0e9747c61041563e744cf01c28c5214665a9bc5511e1b5b6602c  boot-s9plus-7.3.11-usb3-full-ERASES-USERDATA.zip
+```
+
+The archive is 278,474,242 bytes (265.6 MiB). The source USERDATA image
+passed its checksum and a read-only filesystem check. The packaged payloads
+matched the source images. Recovery simulation under Bash and mksh verified
+both partition readbacks and wrote BOOT last. Previous installers remain
+available for rollback.
+
+Back up your files off the phone first. Put the ZIP on microSD or USB
+storage, or use ADB sideload. Follow the [full installation
+instructions](../README.md#standalone-twrp-zip-installers). Wait for
+`INSTALL VERIFIED`, then reboot System manually. Do not format Data or
+install the TWRP app.
