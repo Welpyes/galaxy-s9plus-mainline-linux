@@ -1,4 +1,4 @@
-# Linux 7.3.11 on star2lte: first test image
+# Linux 7.3.11 test images on star2lte
 
 **Build #1 booted on the phone.** This build uses Linux stable `v7.3.11`
 (`5e357b17c0c27529e0b1b9f1cf9abac3050b4d6f`) and the port at `10477b9`.
@@ -64,7 +64,7 @@ fff8959a3c2d47543c7fceb002d3c8485e7ca7c5a1e3793ff90b3239f2fc8234  boot-s9plus-7.
 
 The build at `8d6e713` passed the simulated charger checks and booted on
 QEMU with the previous exFAT and ALSA modules. Simulated TWRP installs under
-Bash and mksh verified BOOT and left USERDATA intact. Phone testing is pending.
+Bash and mksh verified BOOT and left USERDATA intact. Charging worked well in a phone test. Input power was not measured.
 
 Check `uname -v` for `#2`. Run the [power checks](../README.md#power-build-checks)
 after a minute on the PC and again after switching from an unpowered OTG
@@ -86,3 +86,60 @@ instructions](../README.md#standalone-twrp-zip-installers) and preserve VENDOR.
 
 A simulated mksh TWRP install verified both partition readbacks against
 the source images and wrote BOOT last.
+
+## Build 3 USB 3.0 test
+
+**BOOT only for the existing Arch 7.3.11 installation.** The wrapped image
+at `7073837` enables SuperSpeed for USB serial and OTG. It keeps the charging
+limits from build `#2`. All 22 rebuilt external modules matched the installed
+7.3.11 set byte for byte. The Type-C switch is built into the kernel.
+
+Keep the [build #2 BOOT-only ZIP](#build-2-usb-charging-test) available in
+recovery. Verify the test ZIP before copying it to the phone.
+
+```bash
+(cd dist/twrp && sha256sum -c boot-s9plus-7.3.11-usb3-boot-only.zip.sha256)
+```
+
+```text
+82ca80e24695984538e83d4ae319dc61329d4e2b8660ca8525653a34473d4e0e  boot-s9plus-7.3.11-usb3-boot-only.zip
+5206161e585a59920de28d5edf363f22a2296f2abb06cce503c3c81301103e30  boot-s9plus-7.3.11-usb3.img
+```
+
+Install the BOOT-only ZIP in TWRP. Wait for `INSTALL VERIFIED` and reboot
+System manually. Leave USERDATA and VENDOR intact. Do not format Data.
+If USB or boot regresses, install `boot-s9plus-7.3.11-charge2-boot-only.zip`
+in TWRP to restore build `#2`.
+
+### Phone checks
+
+1. Connect directly to a known SuperSpeed PC port with a 5 Gbps data cable.
+   Log in over serial. Run the following commands on the phone, then repeat
+   with the USB-C plug reversed.
+
+   ```bash
+   uname -v
+   cat /sys/class/udc/*/current_speed
+   journalctl -k -b --no-pager | grep -Ei 'SuperSpeed|orientation|CC_STATUS0|USB role|dwc3|xhci'
+   ```
+
+   Expect `#3` and `super-speed`. The PC should show `5000M` for the phone
+   in `lsusb -t`. A PLL lock message alone only confirms PHY startup.
+   A USB 2.0 data cable should still give `high-speed` and working serial.
+2. Check a keyboard at `tty1` through the OTG adapter and multifunction dock.
+   **Leave the dock's charging input disconnected.** The previously tested
+   `1a40:0101` hub is USB 2.0. For a host speed test use a known SuperSpeed
+   adapter and low-power USB 3 drive. On the phone, check the drive's own
+   `lsusb -t` line for `5000M`. A root hub alone cannot establish drive speed.
+3. Reconnect the PC, confirm serial returns and repeat the [charging
+   checks](../README.md#power-build-checks). If only cold boot reaches
+   SuperSpeed, record the kernel log after replugging, before rebooting.
+
+### Local verification
+
+QEMU booted the actual kernel with exFAT and six ALSA core modules.
+The DTB and simulated register checks covered lane reversal, replug, power
+cycling, PLL failure, dock debounce, charging limits and AICL recovery.
+Simulated Bash and mksh TWRP installs verified the wrapped BOOT readback
+and preserved USERDATA. The kernel and uniLoader warnings listed for build
+`#1` remain. Physical link speed and hotplug still need phone tests.

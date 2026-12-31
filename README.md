@@ -42,7 +42,8 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 | Bluetooth | ❌ | Bluetooth support is disabled in the console kernel. |
 | USB-C DisplayPort | ❌ | No external display output, including HDMI through a dock. |
 | USB host | ✅ | [USB keyboards](#usb-keyboard) work at `tty1` through an OTG adapter. Reconnecting the PC restores USB serial. |
-| USB-C dock | 🟡 | USB 2.0 hub support only. **Leave the dock’s charging input disconnected.** Simultaneous charging and host mode are unsupported. |
+| USB-C dock | 🟡 | The tested dock has a USB 2.0 hub. **Leave the dock’s charging input disconnected.** Simultaneous charging and host mode are unsupported. |
+| USB 3.0 | ❓ | [Build #3](docs/arch-linux-7.3.md#build-3-usb-30-test) enables SuperSpeed in both roles. Physical link speed remains unverified. |
 | USB storage and Ethernet | ❓ | Drivers are built in. Physical drives and Ethernet adapters remain untested on Arch. |
 | USB device mode | ✅ | USB serial login at 115200 8N1. The image provides no USB network interface or SSH server. |
 | HDMI audio | ❌ | The console image has no DisplayPort audio path. |
@@ -50,7 +51,7 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 | Headphone jack | ✅ | CS47L93 playback tested on PCM 0. Check the selected output before playback. |
 | Microphones | ❓ | Two internal PDM microphones on PCM 0. No headset microphone. |
 | Battery telemetry | ✅ | The fuel gauge reports charge, voltage and current. The pack thermistor supplies [temperature readings](#power-build-checks). |
-| Charging | 🟡 | USB input sometimes stayed at 100 mA on build `#1`. [Automatic recovery](docs/04-drivers.md#arch-usb-input-recovery) and thermal cutoffs have passed simulation only. |
+| Charging | 🟡 | Charging worked on the phone with [build #2](docs/04-drivers.md#arch-usb-input-recovery). The 900 mA input ceiling remains. Thermal cutoffs passed simulation only. |
 | Vibration | ❌ | The haptic driver is absent. |
 | Notification LED | ❌ | No charging or battery status light. |
 | Buttons | ✅ | Power, volume and Bixby buttons work. Bixby maps to `KEY_CAMERA`. The console has no lock screen or power menu. |
@@ -63,6 +64,9 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 | Motion sensors | ❓ | Untested on Arch. |
 
 ## Flash
+
+Already running the Arch 7.3.11 charging build? Use the [build #3 BOOT-only
+USB 3.0 test](docs/arch-linux-7.3.md#build-3-usb-30-test) to keep your files.
 
 ### First Linux 7.3.11 test
 
@@ -595,6 +599,7 @@ kernel source and the `out` directory selected in the BOOT step.
 ```bash
 python3 scripts/ci/test-fhd.py
 BUILD=/mnt/build python3 scripts/ci/test-power.py "$out/exynos9810-star2lte.dtb"
+BUILD=/mnt/build python3 scripts/ci/test-usb3.py "$out/exynos9810-star2lte.dtb"
 bash scripts/ci/test-green-screen.sh
 bash scripts/ci/test-arch-audio.sh
 python3 scripts/ci/test-keyboard-transfer.py

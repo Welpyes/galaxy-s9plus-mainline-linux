@@ -384,6 +384,20 @@ The PHY uses Samsung's CAL sequence for revision `0x300`. DWC3 calls
 pull-downs, VBUS inputs and tuning. Arch configures only an ACM console
 (`getty` on `ttyGS0`). The legacy Ubuntu image also provides NCM networking.
 
+On Arch 7.3.11 build `#3`, DWC3 also consumes PHY 1. The MAX77705 driver
+sends attach, detach and orientation changes through the Type-C switch,
+even when the USB role stays peripheral. The PHY samples active-low `gpg0-4`
+to select the lane pair. It programs the shared PMA at `0x110a0000` and
+PCS at `0x110b0000` before a role change. A GPIO read error or PLL timeout
+leaves PIPE3 idle for USB 2.0. Detach and reconnect to retry. DisplayPort
+remains disabled on Arch. The charger policy is unchanged.
+
+The calibration and board wiring follow the GPL Exynos9810 Android donor
+(`android_kernel_samsung_exynos9810-mainline`, commits `0fa2c8be2855`,
+`bb4bfebcc204` and `3fea12fdf595`). The Arch driver retains its existing
+clock gates, OTG interlocks and CC polling. Check [negotiated speed on the
+phone](arch-linux-7.3.md#build-3-usb-30-test) after hotplug in both orientations.
+
 ## MUIC -- src/soc/s9p-max77705-muic.c
 
 The Arch kernel polls the MAX77705 CC state every 50 ms during transitions,
