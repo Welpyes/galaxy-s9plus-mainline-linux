@@ -44,7 +44,9 @@ def test_login(vm, password, monitor):
         raise RuntimeError(message)
 
     try:
-        expect(b'login: ')
+        # Fresh package-keyring initialization can take several minutes under
+        # CPU emulation. Keep the normal command timeout after the first login.
+        expect(b'login: ', timeout=600)
         send(b'root')
         expect(b'Password:')
         send(password)
@@ -72,8 +74,8 @@ def test_login(vm, password, monitor):
         if expect(b'ARCH_BOOT_OK', b'ARCH_BOOT_FAILED') != b'ARCH_BOOT_OK':
             fail('Arch console checks failed')
         # Check the phone's module index offline. Never load board drivers on virt.
-        send(b"set -- /usr/lib/modules/*-star2lte-tty*; k=${1##*/}; "
-             b"test $# = 1 && test -d \"$1\" && systemctl is-enabled s9p-sd && systemctl is-enabled s9p-audio && "
+        send(b"set -- /usr/lib/modules/*-star2lte-tty*; "
+             b"test -d \"$1\" && systemctl is-enabled s9p-sd && systemctl is-enabled s9p-audio && "
              b"test $(systemctl is-active s9p-sd) = inactive && test $(systemctl is-active s9p-audio) = inactive && "
              b"test $(systemctl is-enabled alsa-restore) = masked && "
              b"test /etc/udev/rules.d/90-alsa-restore.rules -ef /dev/null && "
@@ -81,8 +83,9 @@ def test_login(vm, password, monitor):
              b"test -s /usr/share/alsa/ucm2/conf.d/s9p-audio/HiFi.conf && "
              b"test ! -e /usr/lib/firmware/calliope_sram.bin && test ! -e /usr/lib/firmware/calliope_dram.bin && "
              b"type -p aplay arecord amixer alsaucm lsblk && aplay -L && "
-             b"(for m in exfat s9p-sd-board s9p-audio-board madera-spi snd-soc-cs47l92 s9p-abox-pcm s9p-max98512; do "
-             b"modprobe -S \"$k\" --show-depends \"$m\" || exit 1; done) && echo MODULES_''OK || echo MODULES_''FAILED")
+             b"(for r in /usr/lib/modules/*-star2lte-tty*; do k=${r##*/}; "
+             b"for m in exfat s9p-sd-board s9p-audio-board madera-spi snd-soc-cs47l92 s9p-abox-pcm s9p-max98512; do "
+             b"modprobe -S \"$k\" --show-depends \"$m\" || exit 1; done; done) && echo MODULES_''OK || echo MODULES_''FAILED")
         if expect(b'MODULES_OK', b'MODULES_FAILED') != b'MODULES_OK':
             fail('Arch audio or microSD image checks failed')
         # Arch excludes root from the user audio sockets. Use a disposable

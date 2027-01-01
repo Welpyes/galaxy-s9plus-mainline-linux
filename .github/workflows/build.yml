@@ -57,6 +57,9 @@ jobs:
       - name: Build matching Arch audio and microSD modules
         run: sudo -E scripts/build/build_arch_modules.sh
 
+      - name: Embed matching modules for BOOT-only upgrades
+        run: sudo -E ARCH_MODULES="$PWD/dist/arch-modules" scripts/build/build_stable.sh
+
       - name: Display switching, rollback and full-sleep recovery simulations
         run: python3 scripts/ci/test-fhd.py
 
@@ -148,7 +151,7 @@ jobs:
       - name: Boot the star2lte Image and load exFAT and ALSA core on QEMU virt
         run: |
           out=$(ls -d dist/m73-* | tail -1)
-          bash scripts/ci/test-kernel-boot.sh "$out/Image" dist/arch-modules
+          bash scripts/ci/test-kernel-boot.sh "$out/Image" dist/arch-modules "$BUILD/out/mainline-initramfs/s9p-modules"
 
       - name: Check the incremental Arch driver packages
         run: |
