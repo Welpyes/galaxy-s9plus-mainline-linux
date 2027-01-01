@@ -60,6 +60,9 @@ jobs:
       - name: Display switching, rollback and full-sleep recovery simulations
         run: python3 scripts/ci/test-fhd.py
 
+      - name: BOOT-only module release migration
+        run: python3 scripts/ci/test-initramfs-modules.py
+
       - name: Boot image (pack_uniloader.sh, official TWRP 3.3.1-0 as template)
         run: |
           curl -fsSL -e https://dl.twrp.me/star2lte/twrp-3.3.1-0-star2lte.img.html \
@@ -93,6 +96,7 @@ jobs:
           assert (Path("dist/arch-modules") / release / "modules.builtin").is_file()
           config = zlib.decompress(kernel[kernel.index(b"IKCFG_ST") + 8:], 31)
           assert config == (out / "kernel.config").read_bytes()
+          assert b"# CONFIG_LOCALVERSION_AUTO is not set\n" in config
           assert b"s9p_decon.panel_sleep=0" in config and b"systemd.mask=s9p-usb-keyboard.service" in config
           assert b"CONFIG_CMDLINE_FORCE=y\n" in config and b"s9p_decon.resolution=720" in config
           assert b"CONFIG_USB_CONFIGFS_ACM=y\n" in config

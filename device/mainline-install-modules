@@ -1,0 +1,29 @@
+#!/bin/sh
+# Install a verified release-specific kit before handing over to Arch. Keep
+# existing module releases for rollback and never replace a populated release.
+set -eu
+kit=$1
+root=$2
+release=$(cat "$kit/release")
+[ "$release" = "$(uname -r)" ] || {
+    echo 'Embedded modules do not match the running kernel' >&2
+    exit 1
+}
+(cd "$kit" && sha256sum -c SHA256SUMS >/dev/null) || exit 1
+modules=$root/usr/lib/modules
+if [ -e "$modules/$release" ]; then
+    # Honor later driver updates and depmod runs on the installed system.
+    # The full installer already supplies this release's complete module kit.
+    exit 0
+fi
+mkdir -p "$modules"
+stage=$modules/.s9p-modules-$$
+[ ! -e "$stage" ] || exit 1
+trap 'rm -rf "$stage"' EXIT HUP INT TERM
+cp -R "$kit/$release" "$stage"
+# The source and destination stay on the same filesystem. A reset before this
+# rename leaves the old release intact and the next boot retries the install.
+mv "$stage" "$modules/$release"
+trap - EXIT HUP INT TERM
+(cd "$modules" && sha256sum -c "$kit/SHA256SUMS" >/dev/null)
+echo "Installed matching modules for $release; previous releases preserved"

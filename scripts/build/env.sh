@@ -15,6 +15,9 @@ BUILD=${BUILD:-/mnt/build}
 # before copying any files into it, even when fetch_mainline.sh was skipped.
 kernel_tag=v7.3.11
 kernel_commit=5e357b17c0c27529e0b1b9f1cf9abac3050b4d6f
+# An explicitly empty value suppresses setlocalversion's fallback SCM suffix.
+# All kernel and external-module builds must use the same release policy.
+export LOCALVERSION=${LOCALVERSION-}
 check_kernel_base() {
 	if [[ $(git -C "$1" rev-parse --verify HEAD) != "$kernel_commit" ]]; then
 		echo "Expected Linux $kernel_tag ($kernel_commit) in $1. Use a fresh BUILD and run fetch_mainline.sh." >&2

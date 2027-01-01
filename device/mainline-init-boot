@@ -70,6 +70,13 @@ if [ ! -x /root/sbin/init ]; then
 	exec setsid sh -i </dev/console >/dev/console 2>&1
 fi
 
+if [ -f /s9p-modules/release ]; then
+	if ! /bin/sh /s9p-install-modules /s9p-modules /root; then
+		log "matching module installation failed; preserving USERDATA"
+		exec setsid sh -i </dev/console >/dev/console 2>&1
+	fi
+fi
+
 # Register snapshot of the USB stack after the drivers have run: PHY (USBCON),
 # DWC3 globals and the PMU isolation bits. Read-only, through /dev/mem.
 rd() { devmem "$1" 32 2>/dev/null || echo "????????"; }

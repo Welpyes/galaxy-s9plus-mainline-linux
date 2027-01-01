@@ -353,6 +353,10 @@ cfg --enable USB_CONFIGFS
 # The console must work before userspace, including with an OTG adapter
 # already connected. Keep the new kernel separate from the old module kit.
 cfg --set-str LOCALVERSION "-star2lte-tty"
+# Port sources are applied to the pinned stable checkout without committing
+# them there. Keep its release stable and record the patch and source snapshot
+# below instead of adding an SCM dirty suffix to every matching module ABI.
+cfg --disable LOCALVERSION_AUTO
 cfg --disable USB_DWC3_GADGET
 for sym in USB USB_DWC3 USB_DWC3_DUAL_ROLE USB_ROLE_SWITCH USB_XHCI_HCD \
 	USB_XHCI_PLATFORM HID_SUPPORT HID HID_GENERIC USB_HID HIDRAW \
@@ -427,6 +431,15 @@ done
 grep -E '^CONFIG_(PSTORE|PSTORE_RAM|PSTORE_CONSOLE|PSTORE_COMPRESS|DEVMEM|MAGIC_SYSRQ|SYSCON_REBOOT_MODE|DRM_SIMPLEDRM|CMDLINE)=' out/.config
 
 echo "=== build ==="
+# Optional verified module kit makes a BOOT-only release-name transition
+# preserve audio and microSD on the existing Arch installation. Build modules
+# against this configuration first, then repeat with ARCH_MODULES set.
+if [ -n "${ARCH_MODULES:-}" ]; then
+	KREL=$(make -s O=out kernelrelease) || exit 1
+	python3 "$PROJ/scripts/build/stage_initramfs_modules.py" \
+		"$ARCH_MODULES" "$RAMFS/s9p-modules" "$KREL" || exit 1
+	install -m755 "$PROJ/device/mainline-install-modules" "$RAMFS/s9p-install-modules"
+fi
 if ! make -j"$(nproc)" O=out Image dtbs >"$LOG" 2>&1; then
 	echo "--- BUILD FAILED ---"
 	grep -nE '\*\*\*|error:|Error [0-9]|warning: .*undefined' "$LOG" | head -40
@@ -508,5 +521,7 @@ cp drivers/ufs/host/ufs-exynos9810.c drivers/ufs/host/ufs-cal-9810.[ch] \
 cp -a "$PROJ/src" "$OUT/port-sources/port"
 cp -a "$PROJ/scripts/build" "$OUT/port-sources/build-scripts"
 git rev-parse HEAD > "$OUT/kernel-base-commit.txt"
+git -C "$PROJ" rev-parse HEAD > "$OUT/port-commit.txt"
+git -C "$PROJ" diff --binary HEAD > "$OUT/port-source.patch"
 sync
 echo "BUILD71_OK $OUT"
