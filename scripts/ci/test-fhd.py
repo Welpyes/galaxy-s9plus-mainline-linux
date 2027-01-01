@@ -354,7 +354,7 @@ code += function('s9p-decon.c', 'static int s9p_decon_get_modes(')
 code += function('s9p-decon.c', 'static int s9p_decon_select_mode(')
 code += r'''
 struct work_struct {void (*fn)(struct work_struct *);};
-struct drm_atomic_state {
+struct drm_atomic_commit {
     struct work_struct commit_work;
     struct drm_device *dev;
     struct drm_crtc_state *old,*next;
@@ -373,20 +373,20 @@ struct drm_atomic_state {
 #define drm_atomic_helper_wait_for_fences(d,s,pre) ((s)->error==3?-EINTR:((s)->fenced++,0))
 #define drm_atomic_helper_wait_for_dependencies(s) assert((s)->swapped)
 #define drm_atomic_helper_commit_cleanup_done(s) ((s)->finished++)
-#define drm_atomic_state_get(s) ((s)->refs++)
-#define drm_atomic_state_put(s) ((s)->refs--)
+#define drm_atomic_commit_get(s) ((s)->refs++)
+#define drm_atomic_commit_put(s) ((s)->refs--)
 #define drm_crtc_commit_wait(c) ((c) && (!(c)->hw_done || !(c)->flip_done)?-ETIMEDOUT:0)
 #define INIT_WORK(w,f) ((w)->fn=(f))
 static struct work_struct *pending;
 #define queue_work(q,w) (pending=(w))
-static int drm_atomic_helper_swap_state(struct drm_atomic_state *a,bool stall) {
+static int drm_atomic_helper_swap_state(struct drm_atomic_commit *a,bool stall) {
     struct s9p_decon *p=to_s9p_decon(a->dev);
     assert(!stall && a->prepared && !a->swapped);
     assert(i[0x840/4]==p->black_dma && i[0x818/4]==SIZE(a->next->mode.hdisplay,a->next->mode.vdisplay));
     p->pipe.crtc.state=a->next;p->pipe.plane.state=a->plane;a->swapped++;
     return 0;
 }
-static void drm_atomic_helper_commit_tail(struct drm_atomic_state *a) {
+static void drm_atomic_helper_commit_tail(struct drm_atomic_commit *a) {
     struct s9p_decon *p=to_s9p_decon(a->dev);
     assert(a->fenced && a->refs==1 && a->prepared && a->swapped);
     if(a->old->active) s9p_decon_pipe_disable(&p->pipe);
@@ -680,7 +680,7 @@ static void test_runtime(bool nonblock) {
         *next=(struct drm_crtc_state){.active=true,.commit=&commit,.event=&p};
         s9p_decon_fill_mode(&next->mode,target);
         fb[cur]=(struct drm_framebuffer){.width=w,.height=h,.pitches={stride*4},.obj={obj+cur}};
-        struct drm_atomic_state a={.dev=&p.drm,.old=old,.next=next,.plane=plane+cur};
+        struct drm_atomic_commit a={.dev=&p.drm,.old=old,.next=next,.plane=plane+cur};
         int before=writes,events=delivered;
         check_modes(&p);
         assert(!s9p_decon_pipe_check(&p.pipe,a.plane,next) && writes==before);
@@ -760,7 +760,7 @@ static void test_runtime(bool nonblock) {
         assert(!next->event && delivered==events+2 && i[0x818/4]==SIZE(w,h));
     }
     /* Do not accept more flips if the old panel mode cannot be restored. */
-    struct drm_atomic_state a={.dev=&p.drm,.old=crtc,.next=crtc+1,.plane=plane+1};
+    struct drm_atomic_commit a={.dev=&p.drm,.old=crtc,.next=crtc+1,.plane=plane+1};
     a.next->active=true;a.next->event=&p;
     fail_packet=packets+1;fail_twice=1;
     assert(s9p_decon_atomic_commit(&p.drm,&a,nonblock)==-EIO && p.restore_failed);

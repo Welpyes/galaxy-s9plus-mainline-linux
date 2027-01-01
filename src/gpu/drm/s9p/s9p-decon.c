@@ -740,8 +740,8 @@ static const struct drm_connector_funcs s9p_conn_funcs = {
 
 static void s9p_decon_modeset_tail(struct work_struct *work)
 {
-	struct drm_atomic_state *state = container_of(work, struct drm_atomic_state,
-						      commit_work);
+	struct drm_atomic_commit *state = container_of(work, struct drm_atomic_commit,
+						       commit_work);
 
 	/* The preflight only reads our black buffer. Wait for the compositor's
 	 * render fence before pipe_enable submits the new primary buffer.
@@ -750,10 +750,10 @@ static void s9p_decon_modeset_tail(struct work_struct *work)
 	drm_atomic_helper_wait_for_dependencies(state);
 	drm_atomic_helper_commit_tail(state);
 	drm_atomic_helper_commit_cleanup_done(state);
-	drm_atomic_state_put(state);
+	drm_atomic_commit_put(state);
 }
 
-static int s9p_decon_atomic_commit(struct drm_device *drm, struct drm_atomic_state *state,
+static int s9p_decon_atomic_commit(struct drm_device *drm, struct drm_atomic_commit *state,
 				    bool nonblock)
 {
 	struct s9p_decon *priv = to_s9p_decon(drm);
@@ -831,7 +831,7 @@ static int s9p_decon_atomic_commit(struct drm_device *drm, struct drm_atomic_sta
 	}
 	priv->width = mode->width;
 	priv->height = mode->height;
-	drm_atomic_state_get(state);
+	drm_atomic_commit_get(state);
 	INIT_WORK(&state->commit_work, s9p_decon_modeset_tail);
 	if (nonblock)
 		queue_work(system_dfl_wq, &state->commit_work);

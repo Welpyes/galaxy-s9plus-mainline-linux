@@ -28,7 +28,7 @@ def require(condition, message):
 def check_boot(path):
     path = path.resolve(strict=True)
     require(path.is_relative_to((PROJECT / 'dist/uniloader').resolve()),
-            'BOOT must come from this checkout\'s dist/uniloader/, not dist/m71-*/boot.img')
+            'BOOT must come from this checkout\'s dist/uniloader/, not dist/m73-*/boot.img')
     require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*\.img', path.name), 'Invalid BOOT filename')
     require(path.stat().st_size <= BOOT_LIMIT, 'BOOT exceeds the star2lte partition size')
     blob = path.read_bytes()

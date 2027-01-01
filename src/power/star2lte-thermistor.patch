@@ -1,4 +1,4 @@
-Exynos9810 ADC and STAR2 battery thermistor for Linux 7.1.
+Exynos9810 ADC and STAR2 battery thermistor for Linux 7.3.11.
 
 Adapted from android_kernel_samsung_exynos9810-mainline e4f2e1655694
 and bafc7a338d8a. Use raw ADC codes, reject disconnected sensors and
@@ -64,14 +64,14 @@ diff --git a/drivers/power/supply/max17042_battery.c b/drivers/power/supply/max1
 +#include <linux/fixp-arith.h>
 +#include <linux/iio/consumer.h>
  #include <linux/init.h>
-@@ -64,2 +66,6 @@ struct max17042_chip {
- 	int    task_period;
+@@ -95,2 +97,6 @@ struct max17042_chip {
+ 	int    temp_max;	/* in tenths of degree Celsius */
 +	struct iio_channel *therm;
 +	u32 *therm_table;
 +	int therm_cells;
 +	bool external_temp;
  };
-@@ -98,2 +104,67 @@
+@@ -129,2 +135,67 @@
 +/* STAR2's MAX77705 relies on the AP to measure the pack thermistor. */
 +static int max17042_init_thermistor(struct max17042_chip *chip)
 +{
@@ -139,19 +139,19 @@ diff --git a/drivers/power/supply/max17042_battery.c b/drivers/power/supply/max1
 +
  static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
  {
-@@ -104,2 +175,5 @@ static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
+@@ -135,2 +206,5 @@ static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
 +	if (chip->therm)
 +		return max17042_read_thermistor(chip, temp);
 +
  	ret = regmap_read(map, MAX17042_TEMP, &data);
  	if (ret < 0)
-@@ -115,3 +189,4 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
+@@ -145,3 +219,4 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
  static int max17042_get_status(struct max17042_chip *chip, int *status)
  {
 +	union power_supply_propval val;
  	int ret, charge_full, charge_now;
-@@ -154,2 +229,11 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
-+	/* Average current can stay positive after a thermal or manual stop. */
+@@ -184,2 +259,11 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
++	/* Respect a thermal or manual stop before inferring status from current. */
 +	if (chip->therm &&
 +	    !power_supply_get_property_from_supplier(chip->battery,
 +						     POWER_SUPPLY_PROP_STATUS, &val) &&
@@ -162,7 +162,7 @@ diff --git a/drivers/power/supply/max17042_battery.c b/drivers/power/supply/max1
 +
  	/*
  	 * Even though we are supplied, we may still be discharging if the
-@@ -1146,2 +1230,6 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq,
+@@ -1477,2 +1561,6 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq,
 +	ret = max17042_init_thermistor(chip);
 +	if (ret)
 +		return dev_err_probe(dev, ret, "cannot get pack thermistor\n");

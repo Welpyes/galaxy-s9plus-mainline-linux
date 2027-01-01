@@ -1,24 +1,18 @@
 #!/bin/bash
-# Fetch the mainline 7.1 tree into $BUILD/src/mainline (shallow clone of the
-# v7.1 tag). The port's drivers and in-tree edits are applied by build71.sh.
+# Fetch the pinned Linux stable tree into $BUILD/src/mainline. The port's
+# drivers and in-tree edits are applied by build71.sh.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 mount_build || exit 1
-mkdir -p "$BUILD/src/mainline"
+mkdir -p "$BUILD/src"
 cd "$BUILD/src"
 
-if [ ! -d mainline/.git ]; then
-	for tag in v7.1 v7.0 master; do
-		echo "trying $tag"
-		if git clone --depth 1 --branch "$tag" \
-		    https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git \
-		    mainline 2>&1 | tail -3; then
-			break
-		fi
-		rm -rf mainline
-	done
+if [ ! -e mainline/.git ]; then
+	git clone --depth 1 --single-branch --branch "$kernel_tag" \
+	    https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git mainline
 fi
 
+check_kernel_base mainline
 cd mainline
 git log -1 --format='%H %s'
 make kernelversion

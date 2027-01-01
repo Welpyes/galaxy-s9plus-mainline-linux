@@ -4,9 +4,10 @@ For **SM-G965F (`star2lte`)** with an unlocked bootloader and TWRP on
 RECOVERY. The Snapdragon S9+ is incompatible. [Build the images and ZIPs](#build)
 from source on a Linux PC. This repository does not ship installers.
 
-The phone boots Linux 7.1 from a uniLoader-wrapped BOOT image. Its initramfs
-mounts USERDATA (`/dev/sda25`) and runs `/sbin/init`. The `-star2lte-tty` kernel
-targets both the original minimal Arch installation and the current image.
+This branch targets **Linux 7.3.11** in a uniLoader-wrapped BOOT image.
+The initramfs mounts USERDATA (`/dev/sda25`) and runs `/sbin/init`. Use the
+[full installer](#standalone-twrp-zip-installers) for the first 7.3 test.
+It **erases USERDATA, including internal storage**. Keep VENDOR intact.
 An older boot log may say “Ubuntu” before it hands control to Arch.
 
 Arch starts a login prompt on `tty1` and a separate USB serial login.
@@ -20,8 +21,9 @@ credits and Ubuntu-specific instructions.
 ## Hardware compatibility
 
 This table covers the default **Arch Linux ARM console image** on `star2lte`.
-It reflects phone tests across Arch builds, including kernel `#19` for display
-switching. The new USERDATA build includes [internal audio and microSD](#audio-and-microsd).
+It reflects phone tests on Linux 7.1, including kernel `#19` for display
+switching. Linux 7.3.11 build `#1` also booted on the phone. The new USERDATA
+build includes [internal audio and microSD](#audio-and-microsd).
 The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built into USERDATA.
 
 ✅ Working on the phone · 🟡 Partial or still under test ·
@@ -40,7 +42,8 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 | Bluetooth | ❌ | Bluetooth support is disabled in the console kernel. |
 | USB-C DisplayPort | ❌ | No external display output, including HDMI through a dock. |
 | USB host | ✅ | [USB keyboards](#usb-keyboard) work at `tty1` through an OTG adapter. Reconnecting the PC restores USB serial. |
-| USB-C dock | 🟡 | USB 2.0 hub support only. **Leave the dock’s charging input disconnected.** Simultaneous charging and host mode are unsupported. |
+| USB-C dock | 🟡 | The tested dock has a USB 2.0 hub. **Leave the dock’s charging input disconnected.** Simultaneous charging and host mode are unsupported. |
+| USB 3.0 | ❓ | [Build #3](docs/arch-linux-7.3.md#build-3-usb-30-test) booted on the phone, which reported USB 2.0 (`high-speed`). SuperSpeed negotiation remains unverified. |
 | USB storage and Ethernet | ❓ | Drivers are built in. Physical drives and Ethernet adapters remain untested on Arch. |
 | USB device mode | ✅ | USB serial login at 115200 8N1. The image provides no USB network interface or SSH server. |
 | HDMI audio | ❌ | The console image has no DisplayPort audio path. |
@@ -48,7 +51,7 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 | Headphone jack | ✅ | CS47L93 playback tested on PCM 0. Check the selected output before playback. |
 | Microphones | ❓ | Two internal PDM microphones on PCM 0. No headset microphone. |
 | Battery telemetry | ✅ | The fuel gauge reports charge, voltage and current. The pack thermistor supplies [temperature readings](#power-build-checks). |
-| Charging | 🟡 | MAX77705 USB charging works. Temperature cutoffs have been tested in simulation only. |
+| Charging | 🟡 | Charging worked on the phone with [build #2](docs/04-drivers.md#arch-usb-input-recovery). The 900 mA input ceiling remains. Thermal cutoffs passed simulation only. |
 | Vibration | ❌ | The haptic driver is absent. |
 | Notification LED | ❌ | No charging or battery status light. |
 | Buttons | ✅ | Power, volume and Bixby buttons work. Bixby maps to `KEY_CAMERA`. The console has no lock screen or power menu. |
@@ -62,7 +65,32 @@ The [WirePlumber timing rule](docs/arch-pipewire.md) for both outputs is built i
 
 ## Flash
 
+Already running the Arch 7.3.11 charging build? Use the [build #3 BOOT-only
+USB 3.0 test](docs/arch-linux-7.3.md#build-3-usb-30-test) to keep your files.
+The [build #3 full installer](docs/arch-linux-7.3.md#build-3-full-installer)
+also includes a fresh Arch USERDATA image and **erases internal storage**.
+
+### First Linux 7.3.11 test
+
+See the [build #1 checks and installer checksum](docs/arch-linux-7.3.md)
+for the first test image. Locally rebuilt images will have different checksums.
+
+Back up BOOT and USERDATA off the phone. Keep the working 7.1 installer
+available in recovery. Install `boot-s9plus-7.3.11-full-ERASES-USERDATA.zip`
+as described [below](#standalone-twrp-zip-installers). This installs matching
+audio, microSD and exFAT modules. The 7.1 modules cannot load on 7.3.11.
+To roll back after a full install, restore both partitions from the same
+backup or reinstall the previous full ZIP. Reinstalling also erases USERDATA.
+
+After boot, check `uname -r` for `7.3.11-star2lte-tty`, then check
+`systemctl --failed`, `lsblk`, `nmcli device` and `cat /sys/devices/system/cpu/online`.
+Test USB serial before switching to OTG. Check panel recovery, [all six KMS
+transitions](#optional-live-tty-test), Wi-Fi, microSD and both audio outputs.
+
 ### Upgrade an existing Arch installation
+
+These BOOT-only instructions apply to builds with compatible installed modules.
+For the 7.1 to 7.3.11 transition, follow the full-install instructions above.
 
 Back up BOOT and keep the backup accessible in recovery. Use only the
 [BOOT-only ZIP](#runtime-kms-boot-only-update) to update the kernel.
@@ -74,13 +102,13 @@ Leave the PC cable in until `tty1` starts on this first boot. Check the
 [battery sensor](#power-build-checks) over USB serial before trying the OTG
 adapter. The kernel masks the earlier
 `s9p-usb-keyboard.service` on every boot. No module installation is needed.
-The builds share `uname -r`. Check the BOOT readback hash to distinguish them.
+Builds of one kernel release can share `uname -r`. Check the BOOT readback hash to distinguish them.
 To roll back, flash your saved **wrapped** BOOT image from TWRP the same way.
 If the old USB module bundle is installed, its service can run again on rollback.
 
 ### Runtime KMS BOOT-only update
 
-`boot-s9plus-kms-boot-only.zip` defaults to **720 × 1480**.
+`boot-s9plus-7.3.11-boot-only.zip` defaults to **720 × 1480**.
 Early boot stays at 1440 × 2960 until DECON takes over. The internal DSI
 connector then advertises three 60 Hz modes through DRM/KMS:
 
@@ -104,12 +132,12 @@ require manual rollback. See the
 Back up BOOT. Verify the new ZIP on the PC:
 
 ```bash
-(cd dist/twrp && sha256sum -c boot-s9plus-kms-boot-only.zip.sha256)
+(cd dist/twrp && sha256sum -c boot-s9plus-7.3.11-boot-only.zip.sha256)
 ```
 
 Select the verified ZIP in TWRP's **Install** screen. After `INSTALL VERIFIED`,
 reboot **System** yourself. **Do not write, format or wipe USERDATA.**
-Never flash `dist/m71-*/boot.img`.
+Never flash `dist/m73-*/boot.img`.
 
 After boot, collect these checks over USB serial:
 
@@ -190,8 +218,8 @@ procedure. Choose one method.
 1. From this checkout, verify both files. Stop on any error.
 
    ```bash
-   (cd dist/image-net && sha256sum -c SHA256SUMS)
-   (cd dist/uniloader && sha256sum -c boot-s9plus-kms.img.sha256)
+   (cd dist/image-k73 && sha256sum -c SHA256SUMS)
+   (cd dist/uniloader && sha256sum -c boot-s9plus-7.3.11.img.sha256)
    ```
 
 2. Boot TWRP (Volume Up + Bixby + Power). Connect USB, uncheck **Data** in
@@ -201,17 +229,17 @@ procedure. Choose one method.
 3. Write the raw ext4 image:
 
    ```bash
-   python3 scripts/flash/flash_s9plus_rootfs_adb.py dist/image-net/s9plus-arch-rootfs.img
+   python3 scripts/flash/flash_s9plus_rootfs_adb.py dist/image-k73/s9plus-arch-rootfs.img
    ```
 
    Wait for `USERDATA_READBACK_VERIFIED` and check the final filesystem report.
    Stay in recovery on errors. The same command resumes interrupted transfers.
 
 4. Flash the matching wrapped BOOT. The script verifies the readback and
-   **automatically reboots**. Never flash `dist/m71-*/boot.img`.
+   **automatically reboots**. Never flash `dist/m73-*/boot.img`.
 
    ```bash
-   python3 scripts/flash/flash_s9plus_boot_adb.py dist/uniloader/boot-s9plus-kms.img
+   python3 scripts/flash/flash_s9plus_boot_adb.py dist/uniloader/boot-s9plus-7.3.11.img
    ```
 
    Do not install the TWRP app or format Data after writing the image.
@@ -220,14 +248,14 @@ procedure. Choose one method.
 
 The [build steps](#build) produce two ZIPs under `dist/twrp/`:
 
-- `boot-s9plus-kms-boot-only.zip`: preserves USERDATA.
-- `boot-s9plus-kms-full-ERASES-USERDATA.zip`: **erases Arch, installed packages,
+- `boot-s9plus-7.3.11-boot-only.zip`: preserves USERDATA.
+- `boot-s9plus-7.3.11-full-ERASES-USERDATA.zip`: **erases Arch, installed packages,
   settings, personal files and internal storage**.
 
 Both have `.sha256` sidecars. Check the selected ZIP before copying it:
 
 ```bash
-(cd dist/twrp && sha256sum -c boot-s9plus-kms-*.zip.sha256)
+(cd dist/twrp && sha256sum -c boot-s9plus-7.3.11-*.zip.sha256)
 ```
 
 Back up the phone off-device first. Use **Install** in TWRP on
@@ -362,10 +390,11 @@ run these commands on the phone:
 ```bash
 uname -a
 cat /sys/bus/platform/devices/14230000.adc/iio:device*/in_voltage4_raw
-cat /sys/class/power_supply/max170xx_battery/{temp,status,health}
-cat /sys/class/power_supply/max77705-charger/{online,status,charge_behaviour}
+cat /sys/class/power_supply/max170xx_battery/{temp,status,health,current_avg}
+cat /sys/class/power_supply/max77705-charger/{online,status,charge_behaviour,input_current_limit}
+cat /sys/class/power_supply/s9p-usb/{input_current_limit,current_max}
 cat /sys/module/s9p_mif/parameters/{cur_khz,why,faulted}
-dmesg | grep -Ei 'thermistor|conversion timed out|charge protection|s9p-mif'
+dmesg | grep -Ei 'thermistor|conversion timed out|charge protection|s9p-mif|AICL|USB input'
 ```
 
 Battery `temp` uses tenths of a degree Celsius. ADC codes 2042, 1575 and 1189
@@ -374,6 +403,10 @@ The CPU die temperatures use whole degrees and can be considerably higher.
 If the pack feels unusually hot, the temperature looks implausible or the
 driver reports a protection failure, unplug the charger and stop testing.
 Do not force charging or deliberately heat the battery.
+
+On the [build #2 BOOT update](docs/arch-linux-7.3.md#build-2-usb-charging-test),
+check the USB current allowance and actual input limit again after reconnecting
+the PC. A negative `current_avg` means the battery supplies part of the load.
 
 At idle, look for memory at `421000` kHz with `gpu 0` and `faulted` set to
 `N`. A short task can raise the clock. `cur_khz` is the last rate the
@@ -453,12 +486,11 @@ Returning to the PC cable should show
 
 Use a fresh Ubuntu 24.04 x86-64 VM with Git, sudo and a working Internet
 connection. The setup scripts install build tools, configure the arm64 APT
-architecture and use `/mnt/build` for the external Linux 7.1 source tree.
+architecture and use `/mnt/build` for the external Linux 7.3.11 source tree.
 Run these commands in Bash. Stop if a command fails. No phone is needed.
 
 ```bash
-git clone https://github.com/Welpyes/galaxy-s9plus-mainline-linux.git
-cd galaxy-s9plus-mainline-linux
+# Start in the checkout containing the 7.3.11 port.
 mkdir -p dist build-logs .build
 sudo scripts/build/setup_build.sh
 sudo scripts/build/toolchain.sh
@@ -477,9 +509,9 @@ BOOT header layout and device tree table. The build never writes RECOVERY.
 echo '5b5d2290940203316024a94581107ffad17670bb2f596fd27ef483d3d2685994  .build/twrp.img' | sha256sum -c -
 sudo scripts/build/build_stable.sh
 # On a fresh checkout there is exactly one build. Confirm it matches BUILD71_OK.
-out=$(ls -d dist/m71-* | tail -1)
-TWRP_IMG="$PWD/.build/twrp.img" scripts/build/pack_uniloader.sh "$out" boot-s9plus-kms.img
-(cd dist/uniloader && sha256sum -c boot-s9plus-kms.img.sha256)
+out=$(ls -d dist/m73-* | tail -1)
+TWRP_IMG="$PWD/.build/twrp.img" scripts/build/pack_uniloader.sh "$out" boot-s9plus-7.3.11.img
+(cd dist/uniloader && sha256sum -c boot-s9plus-7.3.11.img.sha256)
 ```
 
 Omit `PANEL_RESOLUTION` for the 720p preference. `720` and `1080` choose the
@@ -509,7 +541,7 @@ until the optional VM test finishes. The default is `changeme`.
 sudo scripts/build/build_arch_modules.sh
 sudo systemctl restart systemd-binfmt.service
 grep '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
-export WORK="$PWD/.build/net" OUT="$PWD/dist/image-net"
+export WORK="$PWD/.build/arch-k73" OUT="$PWD/dist/image-k73"
 read -rsp 'Image root password: ' IMAGE_PASSWORD; echo
 export IMAGE_PASSWORD
 sudo --preserve-env=IMAGE_PASSWORD WORK="$WORK" OUT="$OUT" image/build-image.sh
@@ -548,13 +580,13 @@ archive, remove both the archive and its `.sig` before rebuilding.
 
 Run the packer once with Python 3.11 or newer. Give it the wrapped BOOT
 and its matching `.sha256` sidecar in `dist/uniloader/`. **Never flash
-`dist/m71-*/boot.img`.** For a BOOT-only ZIP, omit the `--userdata` argument
+`dist/m73-*/boot.img`.** For a BOOT-only ZIP, omit the `--userdata` argument
 and its path. With both images, this command produces both installers:
 
 ```bash
-python3 scripts/build/pack_twrp.py dist/uniloader/boot-s9plus-kms.img \
-    --userdata dist/image-net/s9plus-arch-rootfs.img
-(cd dist/twrp && sha256sum -c boot-s9plus-kms-*.zip.sha256)
+python3 scripts/build/pack_twrp.py dist/uniloader/boot-s9plus-7.3.11.img \
+    --userdata dist/image-k73/s9plus-arch-rootfs.img
+(cd dist/twrp && sha256sum -c boot-s9plus-7.3.11-*.zip.sha256)
 ```
 
 The packer never overwrites existing ZIPs. Use `--output-dir` to choose a
@@ -569,14 +601,20 @@ kernel source and the `out` directory selected in the BOOT step.
 ```bash
 python3 scripts/ci/test-fhd.py
 BUILD=/mnt/build python3 scripts/ci/test-power.py "$out/exynos9810-star2lte.dtb"
+BUILD=/mnt/build python3 scripts/ci/test-usb3.py "$out/exynos9810-star2lte.dtb"
 bash scripts/ci/test-green-screen.sh
 bash scripts/ci/test-arch-audio.sh
 python3 scripts/ci/test-keyboard-transfer.py
 python3 scripts/ci/test-twrp-zip.py
+bash scripts/ci/test-kernel-boot.sh "$out/Image" "${ARCH_MODULES:-dist/arch-modules}"
 ```
 
 The display simulation exercises the driver's mode switches and rollback.
 See [Optional live TTY test](#optional-live-tty-test) for physical validation.
+`test-kernel-boot.sh` boots the actual kernel from the BOOT build on QEMU
+`virt` with a temporary `/init` and the virtual machine's device tree. It
+checks SMP, the kernel release and loading exFAT and the ALSA core modules.
+It skips uniLoader, the phone's UFS handover and all physical hardware.
 For the Arch VM test, use the same `WORK` and `IMAGE_PASSWORD` as the build.
 The VM needs a writable working directory. After a root build, give your
 user ownership of the top-level work directory only:

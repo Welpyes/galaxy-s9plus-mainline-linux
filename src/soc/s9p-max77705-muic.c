@@ -29,7 +29,9 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/power/max77705_charger.h>
+#include <linux/power_supply.h>
 #include <linux/usb/role.h>
+#include <linux/usb/typec_mux.h>
 #include <linux/workqueue.h>
 
 #define REG_UIC_HW_REV		0x00
@@ -50,6 +52,7 @@
 #define REG_CC_STATUS0		0x0a
 #define  CC_STATUS0_CC1		BIT(6)
 #define  CC_STATUS0_CC2		BIT(7)
+#define  CC_STATUS0_RP		GENMASK(5, 4)
 #define  CC_STATUS0_VCONN	BIT(3)
 #define  CC_STATUS0_STAT	GENMASK(2, 0)
 #define  CCSTAT_SINK		1
@@ -97,6 +100,10 @@ struct s9p_muic {
 	struct i2c_client *client;
 	struct delayed_work work;
 	struct usb_role_switch *sw;
+	struct typec_switch *lanes;
+	enum typec_orientation orientation;
+	struct power_supply *usb;
+	int draw_ua;
 	bool host;
 	bool boost;
 	bool probe_adapter;
@@ -112,6 +119,75 @@ static int muic_read(struct s9p_muic *m, u8 reg)
 {
 	return i2c_smbus_read_byte_data(m->client, reg);
 }
+
+/* Only an enumerated gadget may use its MaxPower on a standard USB port.
+ * A charging port (BC1.2 CDP/DCP) or Type-C Rp of at least 1.5 A can
+ * supply power without enumeration. Keep the board below 1 A even there.
+ */
+static int muic_input_budget(int bc, int cc, int cc1, int draw_ua)
+{
+	if (bc < 0 || cc < 0 || cc1 < 0 || (cc1 & CC_STATUS1_FAULTS) ||
+	    !(bc & BC_STATUS_VBUSDET) || (cc & CC_STATUS0_STAT) != CCSTAT_SINK ||
+	    !!(cc & CC_STATUS0_CC1) == !!(cc & CC_STATUS0_CC2))
+		return 0;
+	if (((cc & CC_STATUS0_RP) >> 4) >= 2 ||
+	    (!(bc & BC_STATUS_DCDTMO) && (bc & BC_STATUS_CHGTYP_MASK) >= 2))
+		return 900000;
+	if ((bc & (BC_STATUS_DCDTMO | BC_STATUS_CHGTYP_MASK)) == BC_STATUS_USB)
+		return min(draw_ua, 500000);
+	return 0;
+}
+
+static int muic_usb_get(struct power_supply *psy, enum power_supply_property prop,
+			union power_supply_propval *val)
+{
+	struct s9p_muic *m = power_supply_get_drvdata(psy);
+	int bc, cc, cc1;
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		val->intval = READ_ONCE(m->draw_ua);
+		return 0;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		/* Recheck the live connector on every recovery attempt. */
+		bc = muic_read(m, REG_BC_STATUS);
+		cc = muic_read(m, REG_CC_STATUS0);
+		cc1 = muic_read(m, REG_CC_STATUS1);
+		val->intval = muic_input_budget(bc, cc, cc1, READ_ONCE(m->draw_ua));
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+/* DWC3 calls this on configuration, reset, suspend, resume and disconnect.
+ * Keep its allowance separate from the user's limit on max77705-charger.
+ */
+static int muic_usb_set(struct power_supply *psy, enum power_supply_property prop,
+			const union power_supply_propval *val)
+{
+	struct s9p_muic *m = power_supply_get_drvdata(psy);
+
+	if (prop != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT || val->intval < 0)
+		return -EINVAL;
+	WRITE_ONCE(m->draw_ua, val->intval);
+	power_supply_changed(psy);
+	return 0;
+}
+
+static const enum power_supply_property muic_usb_props[] = {
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+};
+
+static const struct power_supply_desc muic_usb_desc = {
+	.name = "s9p-usb",
+	.type = POWER_SUPPLY_TYPE_USB,
+	.properties = muic_usb_props,
+	.num_properties = ARRAY_SIZE(muic_usb_props),
+	.get_property = muic_usb_get,
+	.set_property = muic_usb_set,
+};
 
 static void muic_log_status(struct s9p_muic *m, const char *when)
 {
@@ -296,6 +372,41 @@ static bool muic_confirm_source(struct s9p_muic *m, int pin)
 	return true;
 }
 
+/* A passive adapter can present a CC pin before the MCU confirms source
+ * mode. Only the existing boost and confirmation path can authorize host.
+ * Ignore VCONN and Rp changes so they never reset an established link.
+ */
+static enum typec_orientation muic_orientation(int cc, int bc, bool host)
+{
+	if (cc < 0 || bc < 0 ||
+	    !!(cc & CC_STATUS0_CC1) == !!(cc & CC_STATUS0_CC2))
+		return TYPEC_ORIENTATION_NONE;
+	if (!host && (!(bc & BC_STATUS_VBUSDET) ||
+		      (cc & CC_STATUS0_STAT) != CCSTAT_SINK))
+		return TYPEC_ORIENTATION_NONE;
+	return cc & CC_STATUS0_CC2 ? TYPEC_ORIENTATION_REVERSE : TYPEC_ORIENTATION_NORMAL;
+}
+
+static void muic_route_lanes(struct s9p_muic *m, int cc, int bc, bool host)
+{
+	enum typec_orientation next = muic_orientation(cc, bc, host);
+	int ret;
+
+	if (!m->lanes || m->orientation == next)
+		return;
+	if (next != TYPEC_ORIENTATION_NONE) {
+		int status = muic_read(m, REG_CC_STATUS1);
+
+		if (status < 0 || (status & CC_STATUS1_FAULTS))
+			next = TYPEC_ORIENTATION_NONE;
+	}
+	ret = typec_switch_set(m->lanes, next);
+	if (ret)
+		dev_warn_ratelimited(&m->client->dev, "USB orientation failed: %d\n", ret);
+	else
+		m->orientation = next;
+}
+
 static void muic_update_role(struct s9p_muic *m, int cc, int bc)
 {
 	struct device *dev = &m->client->dev;
@@ -304,8 +415,11 @@ static void muic_update_role(struct s9p_muic *m, int cc, int bc)
 	enum usb_role role = host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
 	int ret, voltage, cc1;
 
-	if (host == m->host && host == m->boost)
+	/* Both an empty port and a PC use the default peripheral role. */
+	if (host == m->host && host == m->boost) {
+		muic_route_lanes(m, cc, bc, host);
 		return;
+	}
 	if (m->boost && !m->host) {
 		muic_vbus(m, false);
 		return;
@@ -349,8 +463,11 @@ static void muic_update_role(struct s9p_muic *m, int cc, int bc)
 	} else if (m->boost && muic_vbus(m, false)) {
 		return;
 	}
+	/* Select the lanes before DWC3 starts the new role. */
+	muic_route_lanes(m, cc, bc, host);
 	ret = usb_role_switch_set_role(m->sw, role);
 	if (ret) {
+		muic_route_lanes(m, 0, 0, false);
 		dev_err_ratelimited(dev, "USB role %s failed: %d\n", usb_role_string(role), ret);
 		if (host)
 			muic_vbus(m, false);
@@ -381,6 +498,12 @@ static void muic_poll(struct work_struct *work)
 	int cc = muic_read(m, REG_CC_STATUS0);
 	int interval = muic_poll_interval(m, cc, bc);
 
+	if (m->usb && (cc != m->last_cc || (bc >= 0 && bc != m->last_bc))) {
+		if ((bc >= 0 && !(bc & BC_STATUS_VBUSDET)) || muic_source(cc))
+			WRITE_ONCE(m->draw_ua, 0);
+		power_supply_changed(m->usb);
+	}
+
 	/* Read the live CC level, including at boot. The MUIC has no IRQ in
 	 * this DT and a clear-on-read interrupt can miss a whole transition.
 	 */
@@ -408,17 +531,37 @@ static void muic_poll(struct work_struct *work)
 		schedule_delayed_work(&m->work, msecs_to_jiffies(interval));
 }
 
+static void muic_put_lanes(void *data)
+{
+	struct s9p_muic *m = data;
+
+	muic_route_lanes(m, 0, 0, false);
+	typec_switch_put(m->lanes);
+}
+
 static int s9p_muic_probe(struct i2c_client *client)
 {
+	static char *consumers[] = { "max77705-charger" };
+	struct power_supply_config cfg = {
+		.supplied_to = consumers,
+		.num_supplicants = ARRAY_SIZE(consumers),
+	};
 	struct s9p_muic *m;
 	u8 manual = 0;
-	int hw, fw, bc;
+	int hw, fw, bc, ret;
 
 	m = devm_kzalloc(&client->dev, sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return -ENOMEM;
 	m->client = client;
 	i2c_set_clientdata(client, m);
+
+	m->lanes = typec_switch_get(&client->dev);
+	if (IS_ERR(m->lanes))
+		return dev_err_probe(&client->dev, PTR_ERR(m->lanes), "USB orientation switch\n");
+	ret = devm_add_action_or_reset(&client->dev, muic_put_lanes, m);
+	if (ret)
+		return ret;
 
 	hw = muic_read(m, REG_UIC_HW_REV);
 	fw = muic_read(m, REG_UIC_FW_REV);
@@ -441,10 +584,20 @@ static int s9p_muic_probe(struct i2c_client *client)
 	m->last_cc = -1;
 	bc = muic_read(m, REG_BC_STATUS);
 	m->last_bc = bc < 0 ? 0 : bc;
+	/* A PC may already be attached when we reconnect D+/D- at boot. */
+	muic_route_lanes(m, muic_read(m, REG_CC_STATUS0), bc, false);
 
 	if (s9p_muic_path >= 0) {
 		muic_set_path(m, s9p_muic_path);
 		muic_log_status(m, "after switch");
+	}
+
+	if (of_machine_is_compatible("samsung,star2lte")) {
+		cfg.drv_data = m;
+		m->usb = devm_power_supply_register(&client->dev, &muic_usb_desc, &cfg);
+		if (IS_ERR(m->usb))
+			return dev_err_probe(&client->dev, PTR_ERR(m->usb),
+					     "cannot register USB supply\n");
 	}
 
 	INIT_DELAYED_WORK(&m->work, muic_poll);
@@ -460,6 +613,7 @@ static void s9p_muic_shutdown(struct i2c_client *client)
 	cancel_delayed_work_sync(&m->work);
 	if (m->boost)
 		muic_vbus(m, false);
+	muic_route_lanes(m, 0, 0, false);
 }
 
 static void s9p_muic_remove(struct i2c_client *client)

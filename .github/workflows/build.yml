@@ -65,14 +65,14 @@ jobs:
           curl -fsSL -e https://dl.twrp.me/star2lte/twrp-3.3.1-0-star2lte.img.html \
             -o /tmp/twrp.img https://dl.twrp.me/star2lte/twrp-3.3.1-0-star2lte.img
           echo "5b5d2290940203316024a94581107ffad17670bb2f596fd27ef483d3d2685994  /tmp/twrp.img" | sha256sum -c -
-          out=$(ls -d dist/m71-* | tail -1)
+          out=$(ls -d dist/m73-* | tail -1)
           sudo -E TWRP_IMG=/tmp/twrp.img scripts/build/pack_uniloader.sh "$out" boot-s9plus.img
 
       - name: Check the images
         run: |
-          out=$(ls -d dist/m71-* | tail -1)
+          out=$(ls -d dist/m73-* | tail -1)
           python3 - "$out/boot.img" dist/uniloader/boot-s9plus.img <<'PY'
-          import struct, sys, zlib
+          import os, struct, sys, zlib
           from pathlib import Path
           sys.path.insert(0, "scripts/build")
           from boot_parts import parts
@@ -88,12 +88,18 @@ jobs:
           print("text_offset 0x80000, ARM64 magic ok")
           out = Path(sys.argv[1]).parent
           assert kernel in p["kernel"] and (out / "exynos9810-star2lte.dtb").read_bytes() in p["kernel"]
+          release = (Path(os.environ["BUILD"]) / "src/mainline/out/include/config/kernel.release").read_text().strip()
+          assert b"Linux version " + release.encode() + b" " in kernel
+          assert (Path("dist/arch-modules") / release / "modules.builtin").is_file()
           config = zlib.decompress(kernel[kernel.index(b"IKCFG_ST") + 8:], 31)
           assert config == (out / "kernel.config").read_bytes()
           assert b"s9p_decon.panel_sleep=0" in config and b"systemd.mask=s9p-usb-keyboard.service" in config
           assert b"CONFIG_CMDLINE_FORCE=y\n" in config and b"s9p_decon.resolution=720" in config
           assert b"CONFIG_USB_CONFIGFS_ACM=y\n" in config
-          for name in (b"IIO", b"EXYNOS_ADC", b"BATTERY_MAX17042", b"CHARGER_MAX77705", b"S9P_MIF"):
+          for name in (b"IIO", b"EXYNOS_ADC", b"BATTERY_MAX17042", b"CHARGER_MAX77705", b"S9P_MIF",
+                       b"SCSI_UFS_EXYNOS9810", b"SCSI_UFS_VARIABLE_SG_ENTRY_SIZE", b"EXT4_FS",
+                       b"DRM_PANFROST", b"DRM_EXYNOS_BOOTFB", b"DRM_S9P_DECON", b"KEYBOARD_GPIO",
+                       b"TOUCHSCREEN_S6SY761", b"S3C2410_WATCHDOG", b"ARM_S9P_CPUFREQ", b"USB_DWC3_EXYNOS"):
               assert b"CONFIG_" + name + b"=y\n" in config, name
           assert b"CONFIG_SECURITY_LANDLOCK=y\n" in config and b'CONFIG_LSM="landlock,' in config
           assert b"CONFIG_BRCMFMAC_PCIE=y\n" in config and b"CONFIG_PCIE_EXYNOS9810=y\n" in config
@@ -102,6 +108,7 @@ jobs:
           PY
           dtb="$out/exynos9810-star2lte.dtb"
           python3 scripts/ci/test-power.py "$dtb"
+          python3 scripts/ci/test-usb3.py "$dtb"
           test "$(fdtget -tx "$dtb" /soc@0/decon@16030000 reg)" = '16030000 10000 16070000 7000 16021000 1000'
           usb=/soc@0/usb@10c00000
           muic=/soc@0/i2c@14360000/muic@25
@@ -133,6 +140,11 @@ jobs:
             qemu-user-static qemu-system-arm e2fsprogs openssl python3 curl
           sudo systemctl restart systemd-binfmt.service
           grep -q '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
+
+      - name: Boot the star2lte Image and load exFAT and ALSA core on QEMU virt
+        run: |
+          out=$(ls -d dist/m73-* | tail -1)
+          bash scripts/ci/test-kernel-boot.sh "$out/Image" dist/arch-modules
 
       - name: Check the incremental Arch driver packages
         run: |
@@ -191,6 +203,9 @@ jobs:
           test ! -e /mnt/r/etc/pacman.d/gnupg/.s9p-initialized
           test -L /mnt/r/etc/systemd/system/multi-user.target.wants/NetworkManager.service
           test -x /mnt/r/usr/bin/nmtui
+          release=$(cat "$BUILD/src/mainline/out/include/config/kernel.release")
+          (cd /mnt/r/usr/lib/modules && sha256sum -c "$GITHUB_WORKSPACE/dist/arch-modules/SHA256SUMS")
+          test -s "/mnt/r/usr/lib/modules/$release/modules.dep"
           sudo cmp "$GITHUB_WORKSPACE/scripts/build/51-star2lte-pipewire.conf" /mnt/r/etc/wireplumber/wireplumber.conf.d/51-star2lte-pipewire.conf
           sudo grep -q '^alarm:!' /mnt/r/etc/shadow
           sudo umount /mnt/r

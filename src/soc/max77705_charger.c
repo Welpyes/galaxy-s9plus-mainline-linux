@@ -20,6 +20,7 @@
 #include <linux/mfd/max77705-private.h>
 #include <linux/power/max77705_charger.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
@@ -32,6 +33,12 @@ struct s9p_charger {
 	struct max77705_charger_data chg;
 	struct delayed_work thermal_work;
 	bool blocked;
+	struct mutex input_lock;
+	bool manage_input;
+	int user_limit_ua;
+	int target_ua;
+	unsigned int backoff_s;
+	unsigned long next_raise;
 };
 
 static const struct regmap_config max77705_chg_regmap_config = {
@@ -54,10 +61,18 @@ static enum power_supply_property max77705_charger_props[] = {
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 };
 
+static void s9p_input_sag(struct s9p_charger *s)
+{
+	s->backoff_s = s->backoff_s ? min(s->backoff_s * 2, 300u) : 20;
+	s->next_raise = jiffies + s->backoff_s * HZ;
+}
+
 static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
 {
 	struct max77705_charger_data *chg = irq_drv_data;
+	struct s9p_charger *s = container_of(chg, struct s9p_charger, chg);
 	unsigned int regval, irq_status;
+	bool first = true;
 	int err;
 
 	err = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &irq_status);
@@ -67,18 +82,22 @@ static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
 	// irq is fiered at the end of current decrease sequence too
 	// early check AICL_I bit to guard against that excess irq call
 	while (!(irq_status & BIT(MAX77705_AICL_I))) {
-		err = regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &regval);
-		if (err < 0)
-			return IRQ_HANDLED;
-
-		/* Codes 0..3 already mean 100 mA. Never wrap to the maximum. */
-		if (regval <= 3)
-			break;
-		regval--;
-
-		err = regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], regval);
-		if (err < 0)
-			return IRQ_HANDLED;
+		/* Serialize each reduction, never the sleep, with USB and sysfs. */
+		scoped_guard(mutex, &s->input_lock) {
+			if (first && s->manage_input) {
+				s9p_input_sag(s);
+				dev_info_ratelimited(chg->dev, "AICL: waiting %u s before recovery\n",
+						     s->backoff_s);
+				first = false;
+			}
+			err = regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &regval);
+			/* Codes 0..3 already mean 100 mA. Never wrap to the maximum. */
+			if (err || regval <= 3)
+				return IRQ_HANDLED;
+			err = regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], regval - 1);
+			if (err)
+				return IRQ_HANDLED;
+		}
 
 		msleep(AICL_WORK_DELAY_MS);
 
@@ -388,16 +407,16 @@ static int max77705_get_input_current(struct max77705_charger_data *chg,
 					int *val)
 {
 	unsigned int reg_data;
-	int get_current = 0;
+	int ret;
 
-	regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &reg_data);
+	ret = regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &reg_data);
+	if (ret)
+		return ret;
 
 	if (reg_data <= 3)
-		get_current = MAX77705_CURRENT_CHGIN_MIN;
+		*val = MAX77705_CURRENT_CHGIN_MIN;
 	else
-		get_current = (reg_data + 1) * MAX77705_CURRENT_CHGIN_STEP;
-
-	*val = get_current;
+		*val = (reg_data + 1) * MAX77705_CURRENT_CHGIN_STEP;
 
 	return 0;
 }
@@ -491,13 +510,91 @@ static int max77705_chg_get_property(struct power_supply *psy,
 	return 0;
 }
 
+/* Called with input_lock held. Only the thermal monitor may request an
+ * increase, while holding the same device lock as muic_vbus(). All other
+ * callers can only lower the ceiling or postpone recovery.
+ */
+static int s9p_input_update(struct s9p_charger *s, bool recover)
+{
+	struct max77705_charger_data *chg = &s->chg;
+	union power_supply_propval budget;
+	unsigned int status, details, battery;
+	int limit, target, next, ret;
+	bool enabled;
+
+	ret = power_supply_get_property_from_supplier(chg->psy_chg,
+						      POWER_SUPPLY_PROP_CURRENT_MAX, &budget);
+	target = ret ? 0 : min(budget.intval, s->user_limit_ua);
+	target = max(rounddown(target, MAX77705_CURRENT_CHGIN_STEP),
+		     MAX77705_CURRENT_CHGIN_MIN);
+	if (target != s->target_ua) {
+		s->target_ua = target;
+		s->backoff_s = 0;
+		s->next_raise = jiffies + 10 * HZ;
+	}
+	ret = max77705_get_input_current(chg, &limit);
+	if (ret)
+		goto wait;
+	next = target;
+	if (limit == target)
+		return 0;
+	if (limit < target) {
+		if (!recover)
+			goto wait;
+		ret = max77705_charge_enabled(chg, &enabled);
+		if (ret || !enabled)
+			goto wait;
+		ret = regmap_read(chg->regmap, MAX77705_CHG_REG_DETAILS_00, &details);
+		if (ret || (details & MAX77705_CHGIN_DTLS) != MAX77705_CHGIN_DTLS)
+			goto wait;
+		ret = regmap_read(chg->regmap, MAX77705_CHG_REG_DETAILS_01, &details);
+		if (ret || (details & MAX77705_CHG_DTLS) > MAX77705_CHARGER_DONE)
+			goto wait;
+		battery = (details & MAX77705_BAT_DTLS) >> MAX77705_BAT_DTLS_SHIFT;
+		if (battery != MAX77705_BATTERY_GOOD && battery != MAX77705_BATTERY_LOWVOLTAGE)
+			goto wait;
+		ret = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &status);
+		if (ret || !(status & MAX77705_CHGIN_OK) || !(status & MAX77705_AICL_OK))
+			goto wait;
+		if (time_before(jiffies, s->next_raise))
+			return 0;
+		next = min(limit + 2 * MAX77705_CURRENT_CHGIN_STEP, target);
+		s->next_raise = jiffies + 5 * HZ;
+	}
+	ret = max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
+				    MAX77705_CURRENT_CHGIN_MIN, MAX77705_CURRENT_CHGIN_MAX,
+				    MAX77705_CURRENT_CHGIN_STEP, next);
+	if (!ret && (next == target || limit == MAX77705_CURRENT_CHGIN_MIN))
+		dev_info_ratelimited(chg->dev, "USB input %d -> %d mA (target %d mA)\n",
+				     limit / 1000, next / 1000, target / 1000);
+	return ret;
+wait:
+	/* Every bad sample restarts the settling period, preserving longer
+	 * delays from repeated trips on a weak source.
+	 */
+	s->next_raise = jiffies + max(s->backoff_s, 10u) * HZ;
+	return ret;
+}
+
+static void s9p_input_changed(struct power_supply *psy)
+{
+	struct max77705_charger_data *chg = power_supply_get_drvdata(psy);
+	struct s9p_charger *s = container_of(chg, struct s9p_charger, chg);
+
+	guard(mutex)(&s->input_lock);
+	if (s->manage_input && s9p_input_update(s, false))
+		dev_warn_ratelimited(chg->dev, "cannot apply USB input limit\n");
+}
+
 static int max77705_set_property(struct power_supply *psy,
 				 enum power_supply_property psp,
 				 const union power_supply_propval *val)
 {
 	struct max77705_charger_data *chg = power_supply_get_drvdata(psy);
+	struct s9p_charger *s = container_of(chg, struct s9p_charger, chg);
 	int err = 0;
 
+	guard(mutex)(&s->input_lock);
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		err = max77705_set_integer(chg, MAX77705_CHG_CC_LIM,
@@ -507,6 +604,11 @@ static int max77705_set_property(struct power_supply *psy,
 					   val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		if (s->manage_input) {
+			s->user_limit_ua = clamp_val(val->intval, MAX77705_CURRENT_CHGIN_MIN,
+						   MAX77705_CURRENT_CHGIN_MAX);
+			return s9p_input_update(s, false);
+		}
 		err = max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
 					   MAX77705_CURRENT_CHGIN_MIN,
 					   MAX77705_CURRENT_CHGIN_MAX,
@@ -556,6 +658,7 @@ static const struct power_supply_desc max77705_charger_psy_desc = {
 	.num_properties = ARRAY_SIZE(max77705_charger_props),
 	.get_property = max77705_chg_get_property,
 	.set_property = max77705_set_property,
+	.external_power_changed = s9p_input_changed,
 };
 
 static void max77705_chgin_isr_work(struct work_struct *work)
@@ -563,6 +666,7 @@ static void max77705_chgin_isr_work(struct work_struct *work)
 	struct max77705_charger_data *chg =
 		container_of(work, struct max77705_charger_data, chgin_work);
 
+	s9p_input_changed(chg->psy_chg);
 	power_supply_changed(chg->psy_chg);
 }
 
@@ -630,6 +734,10 @@ static void s9p_charge_monitor(struct work_struct *work)
 		goto rearm;
 	}
 	ret = s9p_charge_apply(s, &changed);
+	scoped_guard(mutex, &s->input_lock) {
+		if (s9p_input_update(s, !ret && !s->blocked))
+			dev_warn_ratelimited(chg->dev, "cannot update USB input limit\n");
+	}
 	device_unlock(chg->dev);
 	if (ret) {
 		dev_err_ratelimited(chg->dev, "cannot apply charge protection: %d\n", ret);
@@ -770,6 +878,7 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	chg = &s->chg;
+	mutex_init(&s->input_lock);
 	chg->dev = dev;
 	i2c_set_clientdata(i2c, chg);
 
@@ -816,6 +925,14 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	ret = max77705_charger_initialize(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to initialize charger IC\n");
+	if (of_machine_is_compatible("samsung,star2lte")) {
+		guard(mutex)(&s->input_lock);
+		s->manage_input = true;
+		s->user_limit_ua = MAX77705_CURRENT_CHGIN_MAX;
+		ret = s9p_input_update(s, false);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to set USB input limit\n");
+	}
 
 	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_CHGIN_I),
 					NULL, max77705_chgin_irq,

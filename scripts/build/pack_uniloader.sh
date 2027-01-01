@@ -2,7 +2,7 @@
 # Take the kernel and device tree from a build71 output directory, wrap them in
 # uniLoader, and leave a flashable boot image behind.
 #
-#   TWRP_IMG=<twrp-3.3.1-0-star2lte.img> pack_uniloader.sh <dist/m71-...> <output name> [defconfig]
+#   TWRP_IMG=<twrp-3.3.1-0-star2lte.img> pack_uniloader.sh <dist/m73-...> <output name> [defconfig]
 #
 # The boot image copies its header layout and its DTBH table from the
 # official TWRP 3.3.1-0 image for star2lte (twrp.me), an image this phone's

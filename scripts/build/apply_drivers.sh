@@ -5,6 +5,7 @@ set -uo pipefail
 PROJ=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 . "$PROJ/scripts/build/env.sh"
 SRC="${1:-$BUILD/src/mainline}"
+check_kernel_base "$SRC" || exit 1
 
 echo "--- UFS (Exynos 9810) ---"
 install -m644 "$PROJ/src/ufs/ufs-exynos9810.c" "$PROJ/src/ufs/ufs-cal-9810.c" \
@@ -20,7 +21,7 @@ sed -i 's/\r$//' "$SRC/drivers/soc/samsung/s9p-clkgate.c" \
 	"$SRC/drivers/soc/samsung/s9p-g3d-pd.c" \
 	"$SRC/drivers/soc/samsung/s9p-max77705-muic.c"
 
-echo "--- USB 2.0 PHY (vendor CAL sequence for PHY revision 0x300) ---"
+echo "--- USB 2.0 and SuperSpeed PHY (CAL revisions 0x300 and 0x400) ---"
 install -m644 "$PROJ/src/usb/phy-exynos9810-usbdrd.c" "$SRC/drivers/phy/samsung/" || exit 1
 sed -i 's/\r$//' "$SRC/drivers/phy/samsung/phy-exynos9810-usbdrd.c"
 
@@ -37,13 +38,16 @@ echo "--- MAX77705 charger with charge_behaviour ---"
 # rebase. Guarded: only replace when the tree's file still matches the pinned
 # upstream reference, otherwise leave it alone so a rebase cannot be patched
 # with stale code silently.
-ref="$PROJ/src/reference/max77705_charger.c"     # torvalds/linux v7.1, unmodified
+ref="$PROJ/src/reference/max77705_charger.c"     # unchanged from v7.1 through v7.3.11
 if ! cmp -s "$ref" "$SRC/drivers/power/supply/max77705_charger.c"; then
 	if cmp -s "$PROJ/src/soc/max77705_charger.c" "$SRC/drivers/power/supply/max77705_charger.c"; then
 		: # already installed by us
 	elif [[ $(sha256sum "$SRC/drivers/power/supply/max77705_charger.c" | cut -d' ' -f1) == \
 		671bf7101d885880146eeccc7f10b9c432c1260642ee547fb7d98764a2fe95d9 ]]; then
 		: # cached charge_behaviour driver from the dock build
+	elif [[ $(sha256sum "$SRC/drivers/power/supply/max77705_charger.c" | cut -d' ' -f1) == \
+		5a989affc7241a5ae568b8740f6297831e7cab19d046e51fc7e1a7157f82a411 ]]; then
+		: # cached STAR2 thermal monitor before USB input recovery
 	else
 		echo "MAX77705 upstream driver drifted from the pinned reference —"
 		echo "update src/soc/max77705_charger.c before building."
