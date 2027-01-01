@@ -37,6 +37,9 @@ def stage(source, destination, release):
     root = destination / 'root'
     target = root / 'usr/lib/modules' / release
     target.parent.mkdir(parents=True)
+    # kmod can use /lib/modules or /usr/lib/modules as its compiled default.
+    # Match the merged-/usr layout used by the Arch image for either host.
+    (root / 'lib').symlink_to('usr/lib')
     shutil.copytree(source / release, target)
     (target / 'modules.order').write_text('')
     subprocess.run(['depmod', '-b', root, '-a', release], check=True)
