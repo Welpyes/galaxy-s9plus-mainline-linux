@@ -634,6 +634,7 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 {
 	struct s9p_decon *priv = container_of(pipe, struct s9p_decon, pipe);
 	struct drm_crtc *crtc = &pipe->crtc;
+	struct drm_crtc_state *crtc_state = crtc->state;
 	struct drm_gem_dma_object *obj;
 	struct drm_framebuffer *fb = pipe->plane.state->fb;
 	unsigned long flags;
@@ -658,13 +659,13 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 			previous = old_state ? old_state->fb : NULL;
 			if (previous)
 				drm_framebuffer_get(previous);
-			if (crtc->state->event) {
+			if (crtc_state->event) {
 				priv->flip_vblank_ref = !drm_crtc_vblank_get(crtc);
 				vblank_ok = priv->flip_vblank_ref;
 				priv->flip_cookie++;
 				priv->flip_address = lower_32_bits(obj->dma_addr);
-				priv->flip_event = crtc->state->event;
-				crtc->state->event = NULL;
+				priv->flip_event = crtc_state->event;
+				crtc_state->event = NULL;
 			}
 			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		}
@@ -719,16 +720,19 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 		return;
 	}
 
-	if (crtc->state->event && (priv->enabled || !crtc->state->active)) {
+	/* Completion can let userspace swap in its next atomic state while
+	 * this worker is still polling. Only touch this update's event.
+	 */
+	if (crtc_state->event && (priv->enabled || !crtc_state->active)) {
 		unsigned long flags;
 
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc->state->active &&
+		if (crtc_state->active &&
 		    drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
+			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
 		else
-			drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
+			drm_crtc_send_vblank_event(crtc, crtc_state->event);
+		crtc_state->event = NULL;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
 }

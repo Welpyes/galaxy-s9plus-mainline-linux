@@ -359,6 +359,7 @@ static void drm_crtc_vblank_off(struct drm_crtc *crtc) {vblank_enabled--;}
 static int delivered, vblank_refs, vblank_error, error_logs, frame_sequence;
 static int last_event_sequence;
 static void (*vblank_hook)(void);
+static void (*event_sent_hook)(void);
 #define drm_framebuffer_get(fb) ((fb)->refs++)
 #define drm_framebuffer_put(fb) assert((fb)->refs-- > 0)
 static void drm_crtc_handle_vblank(struct drm_crtc *crtc) {
@@ -367,6 +368,7 @@ static void drm_crtc_handle_vblank(struct drm_crtc *crtc) {
 }
 static void drm_crtc_send_vblank_event(struct drm_crtc *crtc,void *event) {
     assert(event && crtc->dev->event_lock);delivered++;last_event_sequence=frame_sequence;
+    if(event_sent_hook) event_sent_hook();
 }
 static int drm_crtc_vblank_get(struct drm_crtc *crtc) {
     if(vblank_error) return -EINVAL;
@@ -461,7 +463,7 @@ static void reset(void) {
     dpp_reads=dpp_writes=reject_dpp=busy_dpp=stale_crop=mismatched_frame=0;
     mapped=no_dpp_resource=0;
     delivered=vblank_refs=vblank_error=error_logs=frame_sequence=last_event_sequence=0;
-    frame_start_hook=shadow_read_hook=NULL;vblank_hook=NULL;irq_target=NULL;flip_stale=0;
+    frame_start_hook=shadow_read_hook=NULL;vblank_hook=event_sent_hook=NULL;irq_target=NULL;flip_stale=0;
     pending=NULL;s9p_panel_sleep=false;
     memset(g0,0,sizeof(g0));g0[0x18/4]=SIZE(1440,2960)|0x80008000;
     memcpy(saved_g0,g0,sizeof(g0));
@@ -817,6 +819,11 @@ static void test_runtime(bool nonblock) {
     assert(s9p_decon_atomic_commit(&p.drm,&a,false)==-EIO && writes==before);
 }
 
+static struct drm_crtc_state queued_crtc;
+static void swap_next_state(void) {
+    event_sent_hook=NULL;
+    irq_target->pipe.crtc.state=&queued_crtc;
+}
 static void replace_during_vblank(void) {
     vblank_hook=NULL;
     /* The old snapshot may already be complete or may have no event. */
@@ -849,6 +856,10 @@ static void test_flip_completion(unsigned int width) {
         if(fault==5) vblank_error=1;
         if(fault==6) crtc.event=NULL; /* no userspace event */
         if(fault==7) obj[1].dma_addr=obj[0].dma_addr; /* same address */
+        if(fault==8) {
+            queued_crtc=(struct drm_crtc_state){.active=true,.event=(void *)2};
+            event_sent_hook=swap_next_state;
+        }
         s9p_decon_pipe_update(&p.pipe,plane);
         if(fault>=3 && fault<=5) {
             assert(p.flip_failed && error_logs && fb[0].refs==1 && fb[1].refs==1);
@@ -891,6 +902,10 @@ static void test_flip_completion(unsigned int width) {
         }
         assert(delivered==(fault==6?0:1) && !p.flip_event && !vblank_refs);
         if(fault==2) assert(last_event_sequence==2);
+        if(fault==8) {
+            assert(p.pipe.crtc.state==&queued_crtc && queued_crtc.event==(void *)2);
+            p.pipe.crtc.state=&crtc;
+        }
         if(fault==0 || fault==8) {
             /* One real interrupt per alternating flip, including queued work. */
             for(int n=0;n<180;n++) {
