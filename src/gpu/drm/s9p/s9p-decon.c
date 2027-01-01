@@ -220,6 +220,14 @@ struct s9p_decon {
 	bool command_mode;		/* stock DT psr_mode=2: TE-driven */
 	bool hw_trigger;		/* stock DT trig_mode=0 */
 	bool enabled;
+	bool flip_failed;
+	/* Protected by drm.event_lock. Completion follows the active IDMA bank. */
+	struct drm_pending_vblank_event *flip_event;
+	u64 flip_cookie;
+	u32 flip_address;
+	bool flip_vblank_ref;
+	struct drm_framebuffer *retained_fb;
+	struct drm_framebuffer *retained_next_fb;
 	u32 inherited_trig_ctrl;
 	u32 inherited_path0;
 	u32 inherited_path1;
@@ -256,6 +264,25 @@ static u32 s9p_shadow_mask(const struct s9p_decon *priv)
 	 * (decon_reg_update_req_window); the global bit is for GLOBAL_CONTROL
 	 * changes, which this driver never makes. */
 	return DECON_SHADOW_REQ_WIN(priv->win);
+}
+
+static u32 s9p_active_address(struct s9p_decon *priv)
+{
+	return readl(s9p_chan_regs(priv, priv->chan) +
+		     IDMA_SHD_BANK + IDMA_IN_BASE_ADDR_Y);
+}
+
+/* Caller holds event_lock and has proved that old scanout is no longer read. */
+static void s9p_complete_flip(struct s9p_decon *priv)
+{
+	if (!priv->flip_event)
+		return;
+	drm_crtc_send_vblank_event(&priv->pipe.crtc, priv->flip_event);
+	priv->flip_event = NULL;
+	if (priv->flip_vblank_ref) {
+		priv->flip_vblank_ref = false;
+		drm_crtc_vblank_put(&priv->pipe.crtc);
+	}
 }
 
 /*
@@ -349,9 +376,28 @@ static irqreturn_t s9p_decon_irq(int irq, void *data)
 	}
 
 	if (pend & DECON_FRAME_START_INT_PEND) {
+		unsigned long flags;
+		u64 cookie;
+		bool latched;
+
 		writel_relaxed(DECON_FRAME_START_INT_PEND,
 			       priv->decon + DECON_INTERRUPT_PENDING);
+		spin_lock_irqsave(&priv->drm.event_lock, flags);
+		/* Snapshot before vblank accounting. A worker publishing a new
+		 * flip during handle_vblank must not inherit this IRQ's timestamp.
+		 * Never hold event_lock across handle_vblank, which takes it too.
+		 */
+		cookie = priv->flip_cookie;
+		latched = priv->flip_event &&
+			  !(readl(priv->decon + DECON_SHADOW_REG_UPDATE_REQ) &
+			    s9p_shadow_mask(priv)) &&
+			  s9p_active_address(priv) == priv->flip_address;
+		spin_unlock_irqrestore(&priv->drm.event_lock, flags);
 		drm_crtc_handle_vblank(&priv->pipe.crtc);
+		spin_lock_irqsave(&priv->drm.event_lock, flags);
+		if (latched && cookie == priv->flip_cookie)
+			s9p_complete_flip(priv);
+		spin_unlock_irqrestore(&priv->drm.event_lock, flags);
 	}
 	if (pend & DECON_FRAME_DONE_INT_PEND)
 		writel_relaxed(DECON_FRAME_DONE_INT_PEND,
@@ -545,6 +591,7 @@ static void s9p_decon_blank(struct s9p_decon *priv)
 static void s9p_decon_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct s9p_decon *priv = container_of(pipe, struct s9p_decon, pipe);
+	unsigned long flags;
 
 	/*
 	 * Before the interrupt goes: the vblank core accounts for an enabled
@@ -560,6 +607,26 @@ static void s9p_decon_pipe_disable(struct drm_simple_display_pipe *pipe)
 		s9p_decon_blank(priv);
 	s9p_frame_start_irq_set(priv, false);
 	priv->enabled = false;
+	/* blank() can fail or deliberately retain native scanout. A panel that
+	 * stopped emitting does not prove IDMA stopped reading the old buffer.
+	 */
+	if (priv->black_dma &&
+	    !(readl(priv->decon + DECON_SHADOW_REG_UPDATE_REQ) &
+	      s9p_shadow_mask(priv)) &&
+	    s9p_active_address(priv) == lower_32_bits(priv->black_dma)) {
+		spin_lock_irqsave(&priv->drm.event_lock, flags);
+		s9p_complete_flip(priv);
+		WRITE_ONCE(priv->flip_failed, false);
+		spin_unlock_irqrestore(&priv->drm.event_lock, flags);
+		if (priv->retained_fb) {
+			drm_framebuffer_put(priv->retained_fb);
+			priv->retained_fb = NULL;
+		}
+		if (priv->retained_next_fb) {
+			drm_framebuffer_put(priv->retained_next_fb);
+			priv->retained_next_fb = NULL;
+		}
+	}
 }
 
 static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
@@ -569,13 +636,46 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 	struct drm_crtc *crtc = &pipe->crtc;
 	struct drm_gem_dma_object *obj;
 	struct drm_framebuffer *fb = pipe->plane.state->fb;
+	unsigned long flags;
+	struct drm_framebuffer *previous = NULL;
 
+	/* A commit accepted before the previous worker failed may reach here
+	 * after the dependency timeout. Never overwrite its retained DMA pin
+	 * or pending event, and never program another framebuffer after failure.
+	 */
+	if (READ_ONCE(priv->flip_failed))
+		return;
 	if (fb && priv->enabled) {
-		if (s9p_wait_shadow_idle(priv)) {
+		bool changed, vblank_ok = true;
+
+		obj = to_drm_gem_dma_obj(fb->obj[0]);
+		changed = s9p_active_address(priv) != lower_32_bits(obj->dma_addr);
+		if (changed) {
+			/* The atomic helper can time out. Keep the old DMA allocation
+			 * alive until an observed latch or a safe CRTC disable.
+			 */
+			spin_lock_irqsave(&crtc->dev->event_lock, flags);
+			previous = old_state ? old_state->fb : NULL;
+			if (previous)
+				drm_framebuffer_get(previous);
+			if (crtc->state->event) {
+				priv->flip_vblank_ref = !drm_crtc_vblank_get(crtc);
+				vblank_ok = priv->flip_vblank_ref;
+				priv->flip_cookie++;
+				priv->flip_address = lower_32_bits(obj->dma_addr);
+				priv->flip_event = crtc->state->event;
+				crtc->state->event = NULL;
+			}
+			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		}
+		if (!vblank_ok) {
+			drm_err(&priv->drm, "cannot enable flip completion IRQ\n");
+			WRITE_ONCE(priv->flip_failed, true);
+		} else if (s9p_wait_shadow_idle(priv)) {
 			drm_err(&priv->drm,
 				"previous shadow update stuck, skipping flip\n");
+			WRITE_ONCE(priv->flip_failed, true);
 		} else {
-			obj = to_drm_gem_dma_obj(fb->obj[0]);
 			s9p_decon_program_address(priv, obj->dma_addr, fb->pitches[0]);
 			/*
 			 * The vendor's wait_update_done_and_mask half of the
@@ -591,10 +691,32 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 			 * screen that is a torn, half-drawn frame right after
 			 * every click, followed by the correct one.
 			 */
-			if (s9p_wait_shadow_idle(priv))
+			if (s9p_wait_shadow_idle(priv) ||
+			    s9p_active_address(priv) != lower_32_bits(obj->dma_addr)) {
 				drm_err_ratelimited(&priv->drm,
 					"flip did not latch within 50 ms\n");
+				WRITE_ONCE(priv->flip_failed, true);
+			} else if (changed) {
+				/* Release only this update's pin, never an IRQ-shared
+				 * slot which a later commit could already have replaced.
+				 */
+				if (previous)
+					drm_framebuffer_put(previous);
+				previous = NULL;
+			}
 		}
+	}
+	if (previous)
+		priv->retained_fb = previous;
+	if (READ_ONCE(priv->flip_failed)) {
+		/* The target may latch after the timeout. Keep both possible DMA
+		 * sources alive until disable proves the permanent black is active.
+		 */
+		if (fb) {
+			drm_framebuffer_get(fb);
+			priv->retained_next_fb = fb;
+		}
+		return;
 	}
 
 	if (crtc->state->event && (priv->enabled || !crtc->state->active)) {
@@ -738,6 +860,26 @@ static const struct drm_connector_funcs s9p_conn_funcs = {
 
 /* ------------------------------------------------------------- drm device */
 
+static void s9p_decon_commit_tail(struct drm_atomic_commit *state)
+{
+	struct drm_device *drm = state->dev;
+
+	drm_atomic_helper_commit_modeset_disables(drm, state);
+	drm_atomic_helper_commit_planes(drm, state, 0);
+	drm_atomic_helper_commit_modeset_enables(drm, state);
+	drm_atomic_helper_fake_vblank(state);
+	drm_atomic_helper_commit_hw_done(state);
+	/* The IRQ already proves the latch. Waiting for a fresh vblank here
+	 * stalls cleanup for another refresh and throttles queued commits.
+	 */
+	drm_atomic_helper_wait_for_flip_done(drm, state);
+	drm_atomic_helper_cleanup_planes(drm, state);
+}
+
+static const struct drm_mode_config_helper_funcs s9p_mode_helpers = {
+	.atomic_commit_tail = s9p_decon_commit_tail,
+};
+
 static void s9p_decon_modeset_tail(struct work_struct *work)
 {
 	struct drm_atomic_commit *state = container_of(work, struct drm_atomic_commit,
@@ -748,7 +890,7 @@ static void s9p_decon_modeset_tail(struct work_struct *work)
 	 */
 	drm_atomic_helper_wait_for_fences(state->dev, state, false);
 	drm_atomic_helper_wait_for_dependencies(state);
-	drm_atomic_helper_commit_tail(state);
+	s9p_decon_commit_tail(state);
 	drm_atomic_helper_commit_cleanup_done(state);
 	drm_atomic_commit_put(state);
 }
@@ -765,6 +907,9 @@ static int s9p_decon_atomic_commit(struct drm_device *drm, struct drm_atomic_com
 	int ret;
 
 	if (priv->restore_failed)
+		return -EIO;
+	/* A disable remains available to quiesce scanout after a latch timeout. */
+	if (READ_ONCE(priv->flip_failed) && (!next || next->active))
 		return -EIO;
 	if (!next || !next->active || next->mode.hdisplay == priv->width)
 		return drm_atomic_helper_commit(drm, state, nonblock);
@@ -1072,6 +1217,7 @@ static int s9p_decon_probe(struct platform_device *pdev)
 
 	drm_mode_config_init(drm);
 	drm->mode_config.funcs = &s9p_mode_funcs;
+	drm->mode_config.helper_private = &s9p_mode_helpers;
 
 	ret = drm_connector_init(drm, &priv->connector, &s9p_conn_funcs,
 				 DRM_MODE_CONNECTOR_DSI);

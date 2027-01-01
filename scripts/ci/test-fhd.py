@@ -33,6 +33,7 @@ code = r'''
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef uint64_t u64;
 typedef uint64_t dma_addr_t;
 typedef int64_t s64;
 #define __iomem
@@ -51,6 +52,7 @@ typedef int64_t s64;
 #define lockdep_assert_held(x) assert(*(x)==1)
 #define wmb() ((void)0)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define PANEL_W 1440
 #define MIPI_DCS_SET_COLUMN_ADDRESS 0x2a
@@ -90,6 +92,9 @@ static int frame_clears, no_dsim_frame, consume_decon_done;
 static int fail_followup, followups, irq_enabled, vblank_enabled;
 static int bad_followup_frame, stale_followup_address, busy_frame;
 static bool packet_seen, in_transaction;
+static void (*frame_start_hook)(void);
+static void (*shadow_read_hook)(void);
+static int flip_stale;
 static s64 now;
 static int resets, clocks;
 static u8 last_pps[128], last_scaler[6], last_caset[5], last_paset[5];
@@ -134,6 +139,9 @@ static int s9p_panel_write_color_mode_locked(struct s9p_panel *p) {return 0;}
 #define read_poll_timeout(op,value,cond,step,timeout,sleep,args...) ({ \
     value=op(args); (cond) ? 0 : -ETIMEDOUT; })
 static u32 readl(void *p) {
+    if(p==d+0x60/4 && shadow_read_hook) {
+        void (*hook)(void)=shadow_read_hook;shadow_read_hook=NULL;hook();
+    }
     uintptr_t a=(uintptr_t)p;
     if(a>=(uintptr_t)d && a<(uintptr_t)(d+ARRAY_SIZE(d))) {
         size_t offset=(u32*)p-d;
@@ -220,6 +228,8 @@ static void writel(u32 v,void *p) {
         if(reduced && stale_followup_address && followups==stale_followup_address)
             i[0x840/4]=0xdead0000;
         if(reduced && stale_crop) i[0x818/4]=saved_i[0x818/4];
+        if(flip_stale) i[0x840/4]=0xdead0000;
+        if(frame_start_hook && irq_enabled) frame_start_hook();
         /* Test4 had fresh DSIM completion and the new DMA source, but
          * GLOBAL_CONTROL=0x113 and IDMA_OP_STATUS=4. Model a G0 size
          * mismatch as the cause, then require instant stop and rollback.
@@ -248,7 +258,7 @@ for sig in ['static int s9p_panel_disable_panel_key(', 'static int s9p_panel_wri
     code += function('s9p-panel.c', sig)
 code += host
 code += r'''
-struct drm_framebuffer {unsigned int width,height,pitches[1],offsets[1]; void *obj[1];};
+struct drm_framebuffer {int refs; unsigned int width,height,pitches[1],offsets[1]; void *obj[1];};
 struct drm_plane_state {struct drm_framebuffer *fb; unsigned int src_x,src_y;};
 struct drm_display_mode {
     int hdisplay,hsync_start,hsync_end,htotal;
@@ -262,6 +272,7 @@ struct drm_crtc_state {
     bool active;
     void *event;
 };
+struct drm_pending_vblank_event {int unused;};
 struct drm_device {struct device *dev;int event_lock;};
 struct drm_crtc {struct drm_crtc_state *state;struct drm_device *dev;};
 struct drm_simple_display_pipe {
@@ -281,7 +292,13 @@ struct s9p_decon {
     struct s9p_panel *panel;
     unsigned int width,height,win,chan,preferred_width;
     struct s9p_dsu dsu;
-    bool command_mode,hw_trigger,enabled,restore_failed;
+    bool command_mode,hw_trigger,enabled,restore_failed,flip_failed;
+    struct drm_pending_vblank_event *flip_event;
+    uint64_t flip_cookie;
+    u32 flip_address;
+    bool flip_vblank_ref;
+    struct drm_framebuffer *retained_fb,*retained_next_fb;
+    int irq_frame_start;
 };
 #define to_s9p_decon(d) container_of(d,struct s9p_decon,drm)
 static struct drm_display_mode reported[3];
@@ -309,6 +326,14 @@ static void drm_mode_probed_add(struct drm_connector *c,struct drm_display_mode 
 #define DECON_HW_TRIG_EN BIT(0)
 #define DECON_HW_TRIG_MASK_DECON BIT(4)
 #define IDMA_IN_BASE_ADDR_Y 0x40
+#define IDMA_SHD_BANK 0x800
+#define DECON_INTERRUPT_PENDING 0x4c
+#define DECON_EXTRA_INTERRUPT_PENDING 0x50
+#define DECON_FRAME_START_INT_PEND BIT(12)
+#define DECON_FRAME_DONE_INT_PEND BIT(13)
+#define DECON_EXTRA_INT_PEND BIT(4)
+typedef int irqreturn_t;
+#define IRQ_HANDLED 1
 #define SHADOW_POLL_US 250
 #define SHADOW_TIMEOUT_US 50000
 static void *s9p_chan_regs(const struct s9p_decon *p,unsigned int ch) {
@@ -331,18 +356,33 @@ static bool s9p_panel_dcs_enabled(void) {return true;}
 static void s9p_frame_start_irq_set(struct s9p_decon *p,bool on) {irq_enabled=on;}
 static void drm_crtc_vblank_on(struct drm_crtc *crtc) {vblank_enabled++;}
 static void drm_crtc_vblank_off(struct drm_crtc *crtc) {vblank_enabled--;}
-static int delivered;
-static void drm_crtc_send_vblank_event(struct drm_crtc *crtc,void *event) {
-    assert(event);delivered++;
+static int delivered, vblank_refs, vblank_error, error_logs, frame_sequence;
+static int last_event_sequence;
+static void (*vblank_hook)(void);
+#define drm_framebuffer_get(fb) ((fb)->refs++)
+#define drm_framebuffer_put(fb) assert((fb)->refs-- > 0)
+static void drm_crtc_handle_vblank(struct drm_crtc *crtc) {
+    assert(!crtc->dev->event_lock); frame_sequence++;
+    if(vblank_hook) vblank_hook();
 }
-#define drm_crtc_arm_vblank_event drm_crtc_send_vblank_event
-#define drm_crtc_vblank_get(crtc) 0
-#define spin_lock_irqsave(lock,flags) ((flags)=1)
-#define spin_unlock_irqrestore(lock,flags) assert(flags)
-#define drm_err(...) assert(0)
-#define drm_err_ratelimited(...) assert(0)
+static void drm_crtc_send_vblank_event(struct drm_crtc *crtc,void *event) {
+    assert(event && crtc->dev->event_lock);delivered++;last_event_sequence=frame_sequence;
+}
+static int drm_crtc_vblank_get(struct drm_crtc *crtc) {
+    if(vblank_error) return -EINVAL;
+    vblank_refs++;return 0;
+}
+#define drm_crtc_vblank_put(crtc) assert(vblank_refs-- > 0)
+static void drm_crtc_arm_vblank_event(struct drm_crtc *crtc,void *event) {
+    drm_crtc_send_vblank_event(crtc,event);drm_crtc_vblank_put(crtc);
+}
+#define spin_lock_irqsave(lock,flags) do { (flags)=1; assert((*(lock))++==0); } while(0)
+#define spin_unlock_irqrestore(lock,flags) do { assert(flags && (*(lock))--==1); } while(0)
+#define drm_err(...) (error_logs++)
+#define drm_err_ratelimited(...) (error_logs++)
 '''
-for signature in ['static u32 s9p_shadow_mask(', 'static int s9p_wait_shadow_idle(',
+for signature in ['static u32 s9p_shadow_mask(', 'static u32 s9p_active_address(', 'static void s9p_complete_flip(',
+                  'static irqreturn_t s9p_decon_irq(', 'static int s9p_wait_shadow_idle(',
                   'static void s9p_hw_trigger_unmask(',
                   'static void s9p_decon_program_address(',
                   'static void s9p_decon_pipe_enable(', 'static void s9p_decon_blank(',
@@ -386,7 +426,7 @@ static int drm_atomic_helper_swap_state(struct drm_atomic_commit *a,bool stall) 
     p->pipe.crtc.state=a->next;p->pipe.plane.state=a->plane;a->swapped++;
     return 0;
 }
-static void drm_atomic_helper_commit_tail(struct drm_atomic_commit *a) {
+static void s9p_decon_commit_tail(struct drm_atomic_commit *a) {
     struct s9p_decon *p=to_s9p_decon(a->dev);
     assert(a->fenced && a->refs==1 && a->prepared && a->swapped);
     if(a->old->active) s9p_decon_pipe_disable(&p->pipe);
@@ -400,6 +440,11 @@ static void drm_atomic_helper_commit_tail(struct drm_atomic_commit *a) {
 code += function('s9p-decon.c', 'static void s9p_decon_modeset_tail(')
 code += function('s9p-decon.c', 'static int s9p_decon_atomic_commit(')
 code += r'''
+static struct s9p_decon *irq_target;
+static void simulate_frame_start(void) {
+    d[0x4c/4] |= DECON_FRAME_START_INT_PEND;
+    s9p_decon_irq(0,irq_target);
+}
 static struct device dev;
 static struct s9p_panel panel;
 static struct s9p_dsu dsu={.dev=&dev,.decon=d,.dsim=s,.idma=i,.dpp=g0,.win=5};
@@ -415,7 +460,9 @@ static void reset(void) {
     panel=(struct s9p_panel){.panel_id=0x911443,.mode=&s9p_native_mode};
     dpp_reads=dpp_writes=reject_dpp=busy_dpp=stale_crop=mismatched_frame=0;
     mapped=no_dpp_resource=0;
-    delivered=0;pending=NULL;s9p_panel_sleep=false;
+    delivered=vblank_refs=vblank_error=error_logs=frame_sequence=last_event_sequence=0;
+    frame_start_hook=shadow_read_hook=NULL;vblank_hook=NULL;irq_target=NULL;flip_stale=0;
+    pending=NULL;s9p_panel_sleep=false;
     memset(g0,0,sizeof(g0));g0[0x18/4]=SIZE(1440,2960)|0x80008000;
     memcpy(saved_g0,g0,sizeof(g0));
     writes=packets=failed=latches=0;packet_seen=false;
@@ -671,7 +718,7 @@ static void test_runtime(bool nonblock) {
     reset();s9p_resolution=720;s[0x34/4]=0x12340ea1;
     assert(!s9p_decon_select_mode(&pdev,&p) && p.preferred_width==720);
     assert(p.dsu.native_underrun==0xea1);
-    p.pipe.crtc.dev=&p.drm;
+    p.pipe.crtc.dev=&p.drm;irq_target=&p;frame_start_hook=simulate_frame_start;
     for(int n=0;n<=12;n++) {
         int cur=n%2,prev=1-cur;
         struct drm_crtc_state *next=&crtc[cur],*old=&crtc[prev];
@@ -758,6 +805,7 @@ static void test_runtime(bool nonblock) {
         s9p_decon_pipe_update(&p.pipe,NULL);
         assert(i[0x840/4]==obj[cur].dma_addr && i[0x810/4]==SIZE(stride+16,h));
         assert(!next->event && delivered==events+2 && i[0x818/4]==SIZE(w,h));
+        simulate_frame_start();assert(delivered==events+2 && !vblank_refs);
     }
     /* Do not accept more flips if the old panel mode cannot be restored. */
     struct drm_atomic_commit a={.dev=&p.drm,.old=crtc,.next=crtc+1,.plane=plane+1};
@@ -768,11 +816,112 @@ static void test_runtime(bool nonblock) {
     int before=writes;
     assert(s9p_decon_atomic_commit(&p.drm,&a,false)==-EIO && writes==before);
 }
+
+static void replace_during_vblank(void) {
+    vblank_hook=NULL;
+    /* The old snapshot may already be complete or may have no event. */
+    irq_target->flip_cookie++;
+    irq_target->flip_event=(void *)2;
+    irq_target->flip_address=i[0x840/4];
+}
+static void test_flip_completion(unsigned int width) {
+    for(int fault=0;fault<9;fault++) {
+        reset();s9p_resolution=width;
+        struct platform_device pdev={0};
+        struct s9p_decon p={.decon=d,.dma_regs=i,.dsim=s,.panel=&panel,.win=5,
+            .width=1440,.height=2960,.command_mode=true,.hw_trigger=true,.black_dma=0xa0000000};
+        assert(!s9p_decon_select_mode(&pdev,&p));
+        const struct s9p_dsu_mode *profile=s9p_dsu_find_mode(width);
+        struct drm_gem_dma_object obj[2]={{.dma_addr=0xb0000000},{.dma_addr=0xb2000000}};
+        struct drm_framebuffer fb[2]={
+            {.width=width,.height=profile->height,.pitches={width*4},.obj={obj}},
+            {.width=width,.height=profile->height,.pitches={width*4},.obj={obj+1}}};
+        struct drm_plane_state plane[2]={{.fb=fb},{.fb=fb+1}};
+        struct drm_crtc_state crtc={.active=true,.event=(void *)1};
+        p.pipe.crtc.dev=&p.drm;p.pipe.crtc.state=&crtc;p.pipe.plane.state=plane+1;
+        p.enabled=true;irq_enabled=vblank_enabled=1;irq_target=&p;
+        frame_start_hook=simulate_frame_start;
+        i[0x40/4]=i[0x44/4]=i[0x840/4]=obj[0].dma_addr;
+        if(fault==1) frame_start_hook=NULL; /* IRQ delayed past polling */
+        if(fault==2) shadow_read_hook=simulate_frame_start; /* IRQ before programming */
+        if(fault==3) d[0x60/4]=s9p_shadow_mask(&p); /* prior request stuck */
+        if(fault==4) flip_stale=1; /* request clear but active address stale */
+        if(fault==5) vblank_error=1;
+        if(fault==6) crtc.event=NULL; /* no userspace event */
+        if(fault==7) obj[1].dma_addr=obj[0].dma_addr; /* same address */
+        s9p_decon_pipe_update(&p.pipe,plane);
+        if(fault>=3 && fault<=5) {
+            assert(p.flip_failed && error_logs && fb[0].refs==1 && fb[1].refs==1);
+            assert(p.retained_fb==fb && p.retained_next_fb==fb+1 && !delivered);
+            assert(p.flip_event && !crtc.event);
+            int before=writes;
+            crtc.event=(void *)3;
+            s9p_decon_pipe_update(&p.pipe,plane);
+            assert(writes==before && p.retained_fb==fb && p.retained_next_fb==fb+1);
+            struct drm_atomic_commit a={.dev=&p.drm,.next=&crtc};
+            assert(s9p_decon_atomic_commit(&p.drm,&a,false)==-EIO && !a.ordinary);
+            crtc.active=false;
+            assert(!s9p_decon_atomic_commit(&p.drm,&a,false) && a.ordinary);
+            /* A dark panel or failed blank must not release DMA pins. */
+            d[0x60/4]=s9p_shadow_mask(&p);
+            s9p_decon_pipe_disable(&p.pipe);
+            assert(p.flip_failed && fb[0].refs==1 && fb[1].refs==1 && !delivered);
+            before=writes;
+            s9p_decon_pipe_update(&p.pipe,plane);
+            assert(writes==before && fb[0].refs==1 && fb[1].refs==1);
+            /* Only a proven permanent replacement makes release safe. */
+            d[0x60/4]=0;i[0x840/4]=p.black_dma;
+            p.black_dma=0; /* blank itself returns early */
+            p.enabled=true;vblank_enabled=1;
+            s9p_decon_pipe_disable(&p.pipe);
+            assert(p.flip_failed && fb[0].refs==1 && !delivered);
+            p.black_dma=0xa0000000;
+            p.preferred_width=720;crtc.active=true; /* skip blank, inspect active bank */
+            p.enabled=true;vblank_enabled=1;
+            s9p_decon_pipe_disable(&p.pipe);
+            assert(!p.flip_failed && !p.retained_fb && !p.retained_next_fb);
+            assert(!fb[0].refs && !fb[1].refs && delivered==1 && !vblank_refs);
+            simulate_frame_start();assert(delivered==1);
+            continue;
+        }
+        assert(!p.flip_failed && !fb[0].refs && !fb[1].refs && !error_logs);
+        if(fault==1) {
+            assert(!delivered && p.flip_event && vblank_refs==1);
+            simulate_frame_start();
+        }
+        assert(delivered==(fault==6?0:1) && !p.flip_event && !vblank_refs);
+        if(fault==2) assert(last_event_sequence==2);
+        if(fault==0 || fault==8) {
+            /* One real interrupt per alternating flip, including queued work. */
+            for(int n=0;n<180;n++) {
+                int target=n%2;
+                p.pipe.plane.state=plane+target;crtc.event=(void *)1;
+                int sequence=frame_sequence,events=delivered;
+                s9p_decon_pipe_update(&p.pipe,plane+1-target);
+                assert(delivered==events+1 && frame_sequence==sequence+1);
+                assert(last_event_sequence==frame_sequence && !vblank_refs);
+                assert(!fb[0].refs && !fb[1].refs);
+            }
+        }
+        simulate_frame_start();assert(!vblank_refs);
+        /* Publish a different event while handle_vblank runs. The IRQ's
+         * earlier latch snapshot must never complete this newer event. */
+        p.flip_event=(void *)1;p.flip_address=i[0x840/4];p.flip_cookie++;
+        p.flip_vblank_ref=true;vblank_refs=1;
+        int events=delivered;
+        vblank_hook=replace_during_vblank;
+        simulate_frame_start();
+        assert(delivered==events && p.flip_event==(void *)2 && vblank_refs==1);
+        simulate_frame_start();
+        assert(delivered==events+1 && !p.flip_event && !vblank_refs);
+    }
+}
 int main(void) {
     test_mode(720,1480,74);
     test_mode(1080,2220,30);
     mode=&s9p_native_mode;check_framebuffer();
     test_runtime(false);test_runtime(true);
+    test_flip_completion(720);test_flip_completion(1080);test_flip_completion(1440);
 }
 '''
 
@@ -782,6 +931,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     '-fsanitize=undefined', '-fno-sanitize-recover=all', '-o', exe, '-'],
                    input=code, text=True, check=True)
     output = subprocess.run([exe], timeout=10, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+tail = function('s9p-decon.c', 'static void s9p_decon_commit_tail(')
+assert 'drm_atomic_helper_wait_for_flip_done(drm, state);' in tail
+assert 'drm_atomic_helper_wait_for_vblanks' not in tail
+assert '.atomic_commit_tail = s9p_decon_commit_tail' in (SOURCE / 's9p-decon.c').read_text()
 
 # Mode reporting must not pass 1080 through CVT's eight-pixel rounding.
 mode = function('s9p-decon.c', 'static int s9p_decon_get_modes(')
@@ -817,4 +971,5 @@ for line in output.splitlines():
 assert seen == set(tables)
 print('720p/1080p/1440p: all six atomic transitions, blocking and nonblocking commits, '
       'G0 DMA/DPP geometry, three transfers, flips, rollback, padded pitches, '
-      'exact modes, panel PPS tables and wake cycles passed')
+      'exact modes, panel PPS tables, wake cycles, IRQ-timed flips, stale IRQs, '
+      'vblank reference failures and retained DMA buffers passed')
