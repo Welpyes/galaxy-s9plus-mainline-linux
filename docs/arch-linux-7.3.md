@@ -178,3 +178,132 @@ storage, or use ADB sideload. Follow the [full installation
 instructions](../README.md#standalone-twrp-zip-installers). Wait for
 `INSTALL VERIFIED`, then reboot System manually. Do not format Data or
 install the TWRP app.
+
+## Build 4 page-flip completion and stable kernel release
+
+**Ready for a phone test. Actual 60 FPS operation remains unverified.**
+Build `#4` uses Linux `v7.3.11` and port source commit `2d74e87`. Its
+release is `7.3.11-star2lte-tty` and its version is
+`#4 SMP PREEMPT Fri Jan  1 23:37:43 AWST 2027`. The user confirmed the
+charging fix works well. This build keeps that fix and the USB 3 candidate.
+USB SuperSpeed and 15 W charging remain unconfirmed.
+
+### Display correction
+
+Address-changing flips complete from FRAME_START after the active IDMA
+shadow address matches the target and the relevant shadow requests clear.
+The IRQ snapshots event generation before vblank accounting and delivers
+completion once. Each worker keeps its original CRTC state so an immediate
+next-state swap cannot lose its event. Commit cleanup waits for `flip_done`.
+
+A latch failure retains both possible DMA allocations and rejects further
+active commits. Disable releases those references only after observing the
+permanent black buffer active. Failed recovery can require reboot.
+Same-address commits retain their existing event path. Existing enable-path
+latch warnings remain. All three modes and VT recovery need phone testing.
+See [the investigation](../DISPLAY_PAGE_FLIP_30FPS.md) for baseline evidence.
+
+### Module compatibility and USERDATA
+
+Disabling `CONFIG_LOCALVERSION_AUTO` and explicitly setting `LOCALVERSION`
+removes `-dirty`. The external kernel checkout still carries the intended
+port changes. Build output records the upstream base, port commit, applied
+patch and source snapshot.
+
+All 22 audio and microSD modules were rebuilt for the new release path.
+The kernel embeds a verified module kit and dependency indexes. The BOOT-only
+installer writes BOOT in recovery. On first normal boot, initramfs adds
+`/usr/lib/modules/7.3.11-star2lte-tty` when absent. Existing accounts, files,
+old module releases and later owner driver updates stay intact. Invalid kit
+checksums or a failed copy leave a rescue shell before handover. Module
+installation uses a temporary directory and same-filesystem rename.
+
+The full image is a separate clone of the verified clean build `#1` USERDATA
+image with the new module kit added. It keeps the previous module release for
+rollback. Original images and previous installers remain unchanged. Console,
+Wi-Fi, USB serial, watchdog, green-screen recovery, audio and microSD settings
+are retained. No desktop or SSH server was added.
+
+### Local packages
+
+Both ZIPs and their `.sha256` sidecars are in `~/Documents`. The combined
+`SHA256SUMS-s9plus-7.3.11-display4` file verifies both ZIPs there.
+
+| Package | Bytes | Effect |
+| --- | --- | --- |
+| `boot-s9plus-7.3.11-display4-boot-only.zip` | 13,060,403 | Preserves USERDATA, adds matching modules on first normal boot |
+| `boot-s9plus-7.3.11-display4-full-ERASES-USERDATA.zip` | 279,800,294 | Fresh BOOT and USERDATA installation |
+
+**The full ZIP erases USERDATA, including internal storage.** Back up off the
+phone. Put the full ZIP on microSD or USB storage, or use ADB sideload.
+VENDOR and RECOVERY stay intact. Wait for `INSTALL VERIFIED`, then reboot
+System manually. Do not format Data or install the TWRP app.
+Fresh full-install login is `root` / `changeme`. Change it immediately with
+`passwd`, then set `passwd alarm`. BOOT-only preserves existing passwords.
+
+```text
+25786c419be6354f30c82d252771c0e5cf2fef7457d4723a377e1505b95d775c  boot-s9plus-7.3.11-display4-boot-only.zip
+055c616656dda29fce54db114ce4ef547812251278c60b96f8d3d0d465b3420d  boot-s9plus-7.3.11-display4-full-ERASES-USERDATA.zip
+8ee6a8f86d5e8d1f1e5bde93fd81b98a96be85e90fd00920bb8ffba13f32eef9  boot-s9plus-7.3.11-display4.img
+d768cdbcaa7f7b293ab4d5e100f81ab3d5fbf95657b7c4c6e5e2637356868eb2  s9plus-arch-rootfs.img
+```
+
+Final build output is `dist/m73-20270101T153635Z/`, with matching modules in
+`dist/arch-modules-k73-display4/` and USERDATA in `dist/image-k73-display4/`.
+The initial compile at `dist/m73-20270101T153215Z/` is an intermediate build.
+The two-pass build uses `KBUILD_BUILD_VERSION=4`. Build the kernel first,
+then run `build_arch_modules.sh` with an unused `ARCH_MODULES` destination.
+Repeat `build_stable.sh` with that same `ARCH_MODULES` value to embed the kit.
+Only package the final wrapped BOOT image from `dist/uniloader/`.
+
+### Local verification
+
+- The extracted-driver UBSan harness passes all six resolution transitions,
+  alternating flips at every mode, IRQ timing and duplicate IRQs, event state
+  changes, vblank acquisition failure, retained framebuffer references and safe disable.
+  Reintroducing the next-state event read fails the regression test.
+- Six module migration tests pass. Real-kit staging rejects mismatched release,
+  corrupt checksums and missing checked metadata.
+- QEMU boots the actual final Image and loads exFAT plus six ALSA core modules.
+  BusyBox installs the embedded kit, preserves rollback and owner changes, and
+  rejects an intentionally corrupt kit. The log records `MODULE_MIGRATION_OK`
+  and `KERNEL_BOOT_OK`. Its checksum warning belongs to that negative test.
+- All module vermagic values, kernel headers, embedded configuration, ext4
+  integrity, module hashes and indexes pass. Console services, empty caches,
+  absent SSH server and the target WirePlumber rule also pass verification.
+- Charging/AICL, USB 3 candidate, keyboard, audio firmware and green-screen
+  simulations pass. The board DTB is byte-identical to build `#3`.
+- Thirteen recovery tests pass under Bash and mksh. The actual BOOT ZIP passes
+  both shells with exact readback and unchanged USERDATA fixtures.
+- The actual full ZIP passes both shells with complete BOOT and USERDATA
+  readback verification. BOOT is written last. All 120 recorded prior artifact
+  checksums remain unchanged. Both Documents copies pass their checksums.
+- A disposable USERDATA copy boots with the generic Arch ARM64 kernel.
+  Login, filesystem growth, both module dependency trees, PipeWire playback,
+  DHCP, simulated WPA2 and USB keyboard/Caps Lock checks pass. First-boot
+  package-keyring setup exceeded the original four-minute login deadline.
+  A rerun with a ten-minute initial-login wait completed successfully.
+
+The inherited USB PHY/ACPM missing-prototype and uniLoader Kconfig/RWX
+warnings remain. No extra host packages were installed. The phone was not
+flashed or rebooted. Build `#4` has not been pushed or published on GitHub.
+
+### Phone cadence test
+
+The standalone `scripts/ci/kms-cadence.c` probe now accepts a width argument.
+Copy it to the phone and run from its active local TTY with other graphics
+sessions stopped. Verify the DRM device name after reboot.
+
+```bash
+cc -Wall -Wextra -Werror -O2 $(pkg-config --cflags libdrm libseat) kms-cadence.c -o kms-cadence $(pkg-config --libs libdrm libseat)
+for width in 720 1080 1440; do
+    LIBSEAT_BACKEND=logind timeout --signal=TERM --kill-after=5s 15s ./kms-cadence /dev/dri/card2 180 "$width"
+done
+```
+
+Each run must report the requested mode and `KMS_RESTORED`. Alternating flip
+intervals should approach 16.7 ms and sequence steps should usually be one.
+Check visible tearing, same-address commits, client exit, VT return, mode
+switching, green-screen recovery, USB input and kernel warnings.
+QEMU cannot validate the Exynos display, charging/USB hardware, UFS, radio,
+audio or microSD behavior.

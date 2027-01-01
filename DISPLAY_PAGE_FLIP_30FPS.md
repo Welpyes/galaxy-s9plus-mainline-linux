@@ -4,7 +4,7 @@
 
 Investigation date: January 1, 2027. The approximately 30 FPS limit reproduces in a standalone atomic KMS test while the display vblank counter advances at approximately 60 Hz. This isolates the limit below Wavelight, Smithay, Wayland, and GPU rendering. Source inspection identifies late page-flip event arming as the likely mechanism.
 
-A candidate driver patch passed source review and AArch64 object compilation, but has not been booted or validated on the phone. Restoring 60 FPS remains unproven. This document is a handoff for fixing the kernel; creating it does not apply the patch or change the installed kernel.
+The correction is integrated on `kernel-7.3` for build `#4`, with source commit `2d74e87` and release `7.3.11-star2lte-tty`. Offline display tests and the actual-kernel QEMU boot pass. Phone validation and restoring 60 FPS remain unproven. See the [build 4 packages and verification notes](docs/arch-linux-7.3.md#build-4-page-flip-completion-and-stable-kernel-release). The investigation and original candidate details below preserve the baseline evidence.
 
 ## Hardware and source baseline
 
